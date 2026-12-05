@@ -1,0 +1,18 @@
+{
+  "name": "site",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Site - AI construction site assistant (MERN)",
+  "scripts": {
+    "install:all": "npm install && npm install --prefix server && npm install --prefix client",
+    "dev": "concurrently -n api,web -c yellow,cyan \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
+    "test": "npm test --prefix server",
+    "build": "npm run build --prefix client",
+    "start": "npm start --prefix server",
+    "check": "npm run check --prefix server",
+    "reinstall:client": "node tools/reinstall-client.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}
