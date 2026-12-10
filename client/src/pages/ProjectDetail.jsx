@@ -16,6 +16,7 @@ import { PlanBar } from '../components/charts.jsx';
 import { ProjectFormModal } from './Projects.jsx';
 import BuildingRollup from '../components/BuildingRollup.jsx';
 import BuildingTeam from '../components/BuildingTeam.jsx';
+import HoverText from '../components/HoverText.jsx';
 
 const norm = (v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
 
@@ -176,10 +177,13 @@ export default function ProjectDetail() {
                 <li key={o._id} className={`list-row ${o.status === 'closed' ? 'is-closed' : ''}`}>
                   <span className={`cat-dot cat-${o.category}`} />
                   <div className="list-main">
-                    <div className="list-title">{o.description}</div>
+                    <div className="list-title"><HoverText text={o.description} /></div>
                     <div className="list-sub">{cap(o.category)} · {o.responsible || 'Not assigned'} · <span className={o.status === 'open' && isOverdue(o.dueDate) ? 'danger-text' : ''}>due {fmtShort(o.dueDate)}</span></div>
+                    {o.status === 'open' && o.awaitingOffice && <div className="list-sub danger-text">Not resolved by its date — waiting for the project office&apos;s reply</div>}
+                    {o.officeReply && <div className="list-sub">Office reply ({fmtShort(o.officeReplyAt)}{o.officeReplyBy ? `, ${o.officeReplyBy}` : ''}): {o.officeReply}</div>}
                   </div>
                   {o.escalate && o.status === 'open' ? <Badge value="escalate" /> : <Badge value={o.status} />}
+                  {isAdmin && o.status === 'open' && o.awaitingOffice && <button className="btn btn-primary btn-sm" onClick={() => setModal({ type: 'reply', item: o })}>Reply to engineer</button>}
                   {isAdmin && o.status === 'open' && <button className="icon-btn" title="Mark resolved" aria-label="Mark resolved" onClick={() => run(() => api.patch(`/openitems/${o._id}`, { status: 'closed', closedAt: new Date() }), 'Marked as resolved')}><FiCheck /></button>}
                 </li>
               ))}
@@ -212,6 +216,7 @@ export default function ProjectDetail() {
       {modal?.type === 'project' && <ProjectFormModal project={data.project} onClose={() => setModal(null)} onSaved={() => { setModal(null); reload({ silent: true }); }} />}
       {modal?.type === 'bulk' && <BulkActivityModal project={id} buildings={data.project.buildings || []} defaultBuilding={current.building} defaultFloor={current.floor} onClose={() => setModal(null)} onSaved={() => { setModal(null); reload({ silent: true }); }} />}
       {modal?.type === 'work' && <ActivityModal item={modal.item} locations={locations} ctx={{ project: id, building: modal.item.building ?? current.building, floor: modal.item.floor ?? current.floor }} milestones={data.milestones.filter((m) => !modal.item._id || (m.building === modal.item.building && m.floor === modal.item.floor))} onClose={() => setModal(null)} onSaved={() => { setModal(null); reload({ silent: true }); }} />}
+      {modal?.type === 'reply' && <OfficeReplyModal item={modal.item} onClose={() => setModal(null)} onSaved={() => { setModal(null); reload({ silent: true }); }} />}
       {modal?.type === 'milestone' && <MilestoneModal ctx={{ project: id, ...current }} onClose={() => setModal(null)} onSaved={() => { setModal(null); reload({ silent: true }); }} />}
       <ConfirmDialog open={!!confirm} title={confirm?.title} message={confirm?.message} danger confirmLabel="Delete" busy={busy} onClose={() => setConfirm(null)} onConfirm={() => run(confirm.action, confirm.done)} />
     </>
@@ -229,6 +234,11 @@ function AutomationCard({ project, onSaved }) {
     enabled: !!st.autoRound?.enabled, time: st.autoRound?.time || '18:00', channel: st.autoRound?.channel || 'chat',
     workingDays: st.workingDays?.length ? st.workingDays : [1, 2, 3, 4, 5, 6], checks: st.checks || 'combined',
   });
+  const pa = st.productivityAsk || {};
+  const [prod, setProd] = useState({
+    enabled: pa.enabled !== false, eveningAt: pa.eveningAt || '18:00', nightFrom: pa.nightFrom || '20:00', morningAt: pa.morningAt || '09:00', channel: pa.channel || 'chat',
+  });
+  const setP = (k) => (e) => { const v = e.target.type === 'checkbox' ? e.target.checked : e.target.value; setProd((x) => ({ ...x, [k]: v })); };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const status = useAsync(() => api.get(`/rounds/schedule/${project._id}`), [project._id]);
@@ -237,7 +247,7 @@ function AutomationCard({ project, onSaved }) {
   const save = async () => {
     setBusy(true); setError(null);
     try {
-      const saved = await api.patch(`/rounds/settings/${project._id}`, { autoRound: { enabled: f.enabled, time: f.time, channel: f.channel }, workingDays: f.workingDays, checks: f.checks });
+      const saved = await api.patch(`/rounds/settings/${project._id}`, { autoRound: { enabled: f.enabled, time: f.time, channel: f.channel }, workingDays: f.workingDays, checks: f.checks, productivityAsk: prod });
       const n = saved.schedule;
       toast(n ? `Saved. Next automatic round: ${n.dueNow ? 'within a minute' : `${n.today ? 'today' : fmtDay(n.date)} at ${n.time}`}` : 'Automation settings saved');
       status.reload({ silent: true });
@@ -283,6 +293,21 @@ function AutomationCard({ project, onSaved }) {
           </select>
         </Field>
       </div>
+      <div className="auto-sub">
+        <h4>Productivity at the end of each shift</h4>
+        <p className="muted small">The AI asks each engineer what their crew got done, activity by activity and floor by floor: <strong>day-shift engineers in the evening, night-shift engineers the next morning</strong> — every working day, with or without a labour report (set the shift on the Engineers page). Engineers without a set shift are asked after their labour report: before the night-shift time it counts as the day shift, after it as the night shift. Two engineers on the same work in two shifts are both asked, and the dashboard adds day and night up.</p>
+        <div className="form-grid">
+          <label className="check-row field-full"><input type="checkbox" checked={prod.enabled} onChange={setP('enabled')} /> Ask each engineer their productivity at the end of their shift</label>
+          <Field label="Day shift: ask at"><input type="time" value={prod.eveningAt} onChange={setP('eveningAt')} disabled={!prod.enabled} /></Field>
+          <Field label="Shift not set: labour from this time = night"><input type="time" value={prod.nightFrom} onChange={setP('nightFrom')} disabled={!prod.enabled} /></Field>
+          <Field label="Night shift: ask next morning at"><input type="time" value={prod.morningAt} onChange={setP('morningAt')} disabled={!prod.enabled} /></Field>
+          <Field label="Channel">
+            <select value={prod.channel} onChange={setP('channel')} disabled={!prod.enabled}>
+              <option value="chat">Site app</option><option value="whatsapp">WhatsApp</option><option value="voice">Phone call (Twilio)</option>
+            </select>
+          </Field>
+        </div>
+      </div>
     </Card>
   );
 }
@@ -308,6 +333,34 @@ function MilestoneModal({ ctx, onClose, onSaved }) {
       <form className="form-grid" onSubmit={save}>
         <Field label="Milestone" full><input required value={f.name} onChange={(e) => { const v = e.target.value; setF((x) => ({ ...x, name: v })); }} placeholder="e.g. Slab casting" /></Field>
         <Field label="Planned date" full><input required type="date" value={f.plannedDate} onChange={(e) => { const v = e.target.value; setF((x) => ({ ...x, plannedDate: v })); }} /></Field>
+      </form>
+    </Modal>
+  );
+}
+
+/** The project office answers an issue the chatbot escalated: the reason / plan goes to the engineer at once. */
+function OfficeReplyModal({ item, onClose, onSaved }) {
+  const toast = useToast();
+  const [f, setF] = useState({ text: '', dueDate: '' });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const save = async (e) => {
+    e?.preventDefault();
+    setBusy(true); setError(null);
+    try {
+      const r = await api.post(`/openitems/${item._id}/office-reply`, { text: f.text, ...(f.dueDate ? { dueDate: f.dueDate } : {}) });
+      toast(r.sentTo ? `Sent to ${r.sentTo}` : 'Reply saved (no engineer linked to this item)');
+      onSaved();
+    } catch (err) { setError(err); } finally { setBusy(false); }
+  };
+  return (
+    <Modal open title="Reply to the engineer" onClose={onClose} width={520}
+      footer={<><button className="btn btn-secondary" onClick={onClose}>Cancel</button><button className="btn btn-primary" onClick={save} disabled={busy || !f.text.trim()}>{busy ? 'Sending…' : 'Send to engineer'}</button></>}>
+      <ErrorBanner error={error} />
+      <p className="muted small">Not resolved by its date: “{item.description}”. Tell the engineer why, or what the office is doing about it. The chatbot will not ask the engineer for a new date.</p>
+      <form className="form-grid" onSubmit={save}>
+        <Field label="Reason / plan" full><textarea rows={4} required value={f.text} onChange={(e) => { const v = e.target.value; setF((x) => ({ ...x, text: v })); }} placeholder="e.g. The client will hand over the area after the boundary survey; the vendor is sending the shuttering on Friday." /></Field>
+        <Field label="New expected date (optional)" hint="With a date, the chatbot checks on it again on its schedule; without one it stays with the office." full><input type="date" value={f.dueDate} onChange={(e) => { const v = e.target.value; setF((x) => ({ ...x, dueDate: v })); }} /></Field>
       </form>
     </Modal>
   );

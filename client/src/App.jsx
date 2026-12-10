@@ -18,6 +18,8 @@ import ActionItems from './pages/ActionItems.jsx';
 import Portfolio from './pages/dashboards/Portfolio.jsx';
 import BuildingProgress from './pages/dashboards/BuildingProgress.jsx';
 import Constraints from './pages/dashboards/Constraints.jsx';
+import Productivity from './pages/dashboards/Productivity.jsx';
+import MonthlyPlan from './pages/dashboards/MonthlyPlan.jsx';
 import { BuildingsList, BuildingEdit } from './pages/Buildings.jsx';
 
 function AdminOnly({ children }) {
@@ -41,6 +43,8 @@ function AppRoutes() {
         <Route path="/dashboards/portfolio" element={<AdminOnly><Portfolio /></AdminOnly>} />
         <Route path="/dashboards/building" element={<AdminOnly><BuildingProgress /></AdminOnly>} />
         <Route path="/dashboards/constraints" element={<AdminOnly><Constraints /></AdminOnly>} />
+        <Route path="/dashboards/productivity" element={<AdminOnly><Productivity /></AdminOnly>} />
+        <Route path="/dashboards/monthly-plan" element={<AdminOnly><MonthlyPlan /></AdminOnly>} />
         <Route path="/buildings" element={<AdminOnly><BuildingsList /></AdminOnly>} />
         <Route path="/buildings/:id" element={<AdminOnly><BuildingEdit /></AdminOnly>} />
         <Route path="/calls" element={<Calls />} />

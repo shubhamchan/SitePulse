@@ -155,6 +155,7 @@ const DEFAULTS = {
   // What the daily site report asks an engineer, by their work. Safety is the same for everyone.
   // structure: piles, concrete and slab are asked; trades / pm / materials: the labour, P&M and procurement questions.
   // words: an assigned work (or activity) with one of these words belongs to this kind of work.
+  // mep: MEP work — an engineer whose work is all MEP gives the building's MEP labour, counted apart from the civil labour.
   workProfiles: [
     { key: 'structure', label: 'Civil / structure', structure: true,
       words: ['concret', 'rcc', 'pcc', 'pile', 'piling', 'slab', 'column', 'beam', 'raft', 'footing', 'foundation', 'shuttering', 'formwork', 'reinforcement', 'rebar', 'steel fixing', 'excavat', 'earthwork', 'earth work', 'structur', 'civil', 'retaining wall', 'shear wall', 'lintel', 'staircase'],
@@ -166,22 +167,22 @@ const DEFAULTS = {
       trades: ['mason', 'tile_fixer', 'painter', 'pop_worker', 'carpenter', 'helper'],
       pm: ['Mixer machine', 'Material hoist', 'Passenger hoist', 'RSP', 'MFP', 'Cutting / grinding machine', 'Drill machine'],
       materials: ['bricks', 'blocks', 'cement', 'sand', 'tiles', 'paint', 'putty', 'pop'] },
-    { key: 'phe', label: 'PHE / plumbing',
+    { key: 'phe', label: 'PHE / plumbing', mep: true,
       words: ['plumb', 'phe', 'sanitary', 'drainage', 'drain', 'water supply', 'sewer', 'sewage', 'soil pipe', 'waste pipe', 'cpvc', 'upvc', 'swr', 'stp', 'wtp', 'manhole', 'rain water', 'rainwater'],
       trades: ['plumber', 'pipe_fitter', 'welder', 'helper'],
       pm: ['Pipe threading machine', 'Pressure test pump', 'Core cutting machine', 'Welding machine', 'Drill machine'],
       materials: ['cpvc_pipe', 'upvc_pipe', 'gi_pipe', 'pipe_fittings', 'sanitary_ware'] },
-    { key: 'hvac', label: 'HVAC',
+    { key: 'hvac', label: 'HVAC', mep: true,
       words: ['hvac', 'duct', 'ahu', 'fcu', 'chiller', 'ventilat', 'air condition', 'air-condition', 'vrf', 'vrv', 'insulation', 'cooling tower', 'exhaust'],
       trades: ['duct_fitter', 'technician', 'insulator', 'welder', 'helper'],
       pm: ['Scissor lift', 'Duct fabrication machine', 'Welding machine', 'Hydra crane', 'Drill machine'],
       materials: ['gi_sheet', 'duct', 'insulation', 'copper_pipe', 'ahu_fcu'] },
-    { key: 'electrical', label: 'Electrical',
+    { key: 'electrical', label: 'Electrical', mep: true,
       words: ['electric', 'wiring', 'conduit', 'cable', 'distribution board', 'panel', 'lighting', 'light fitting', 'earthing', 'switch', 'transformer', 'busbar', 'bus duct', 'elv', 'cctv', 'lt panel', 'ht panel'],
       trades: ['electrician', 'helper'],
       pm: ['Scissor lift', 'Cable pulling winch', 'Drill machine', 'DG set'],
       materials: ['conduit', 'cable', 'wire', 'db_panel', 'light_fittings'] },
-    { key: 'fire', label: 'Fire fighting',
+    { key: 'fire', label: 'Fire fighting', mep: true,
       words: ['fire fighting', 'firefighting', 'fire-fighting', 'sprinkler', 'hydrant', 'fire alarm', 'fire pump', 'fire protection'],
       trades: ['pipe_fitter', 'welder', 'helper'],
       pm: ['Welding machine', 'Pipe threading machine', 'Pressure test pump', 'Scissor lift'],
@@ -285,7 +286,8 @@ function programOf(building) {
   const own = building.phases || [];
   return base.map((p) => {
     const o = own.find((x) => Number(x.phase) === p.phase);
-    return o && o.start && o.finish ? { ...p, name: o.name || p.name, work: o.work || p.work, start: o.start, finish: o.finish } : p;
+    const finishedOn = o?.finishedOn || null; // the phase's actual finish, entered by the admin
+    return o && o.start && o.finish ? { ...p, name: o.name || p.name, work: o.work || p.work, start: o.start, finish: o.finish, finishedOn } : { ...p, finishedOn };
   });
 }
 const currentPhase = (program, key) => (!program.length ? null : program.find((p) => key >= p.start && key <= p.finish) || (key < program[0].start ? null : program[program.length - 1]));

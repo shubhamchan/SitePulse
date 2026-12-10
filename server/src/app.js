@@ -47,6 +47,8 @@ function createApp({ serveClient = true } = {}) {
   const authLimiter = (max) => rateLimit({ windowMs: 15 * 60 * 1000, limit: max, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many attempts. Try again in a few minutes.' } });
   app.use('/api/auth/login', authLimiter(20));
   app.use('/api/auth/register', authLimiter(10));
+  app.use('/api/auth/forgot', authLimiter(5));
+  app.use('/api/auth/reset', authLimiter(10));
   app.use('/api/auth', require('./routes/auth'));
 
   // Provider webhooks (public, verified by signatures)
@@ -67,11 +69,17 @@ function createApp({ serveClient = true } = {}) {
   app.use('/api/buildings', require('./routes/buildings'));
   app.use('/api/dashboards', require('./routes/dashboards'));
   app.use('/api/constraints', require('./routes/constraints'));
+  app.use('/api/pm', require('./routes/pm')); // engineers for their own building, admins for any
+  app.use('/api/labour', require('./routes/labour')); // each engineer their own labour; the admin the building's total
+  app.use('/api/productivity', require('./routes/productivity')); // labour against the work done, per engineer and day
+  app.use('/api/monthly-plan', require('./routes/monthlyPlan')); // the admin's monthly plan against the work done (day + night)
+  app.use('/api/daily-records', require('./routes/dailyRecordFill')); // admin only, checked on the route
   app.use('/api/daily-records', requireRole('admin'), crud(M.DailyRecord, { filters: ['project', 'building', 'date', 'engineer'], sort: { date: -1 }, readOnly: true }));
   app.use('/api/projects', require('./routes/projectTeam'));
   app.use('/api/projects', crud(M.Project, { sort: { name: 1 }, allowDelete: false }));
   app.use('/api/workitems', crud(M.WorkItem, { filters: ['project', 'building', 'floor', 'status'], sort: { plannedDate: 1 } }));
   app.use('/api/milestones', crud(M.Milestone, { filters: ['project', 'building', 'floor', 'status'], sort: { plannedDate: 1 } }));
+  app.use('/api/openitems', require('./routes/openItemReply')); // admin only, checked on the route
   app.use('/api/openitems', crud(M.OpenItem, { filters: ['project', 'building', 'floor', 'status', 'category', 'workItem', 'engineer'], sort: { dueDate: 1 }, updateRole: ['admin', 'engineer'] }));
   app.use('/api/progress-updates', crud(M.ProgressUpdate, { filters: ['project', 'activity', 'engineer', 'conversation', 'date', 'source'], sort: { reportedAt: -1 }, readOnly: true }));
   app.use('/api/records', crud(M.Record, { filters: ['project', 'conversation', 'category', 'confirmation'], sort: { createdAt: -1 }, readOnly: true }));

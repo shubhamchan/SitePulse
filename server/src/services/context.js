@@ -46,7 +46,7 @@ async function promisesFor(workItems, conversation) {
   return out;
 }
 
-async function loadContext({ project, building, floor, engineer, activities, scope, initiator, conversation }) {
+async function loadContext({ project, building, floor, engineer, activities, scope, initiator, conversation, purpose }) {
   const [proj, eng] = await Promise.all([Project.findById(project).lean(), User.findById(engineer).lean()]);
   if (!proj) throw Object.assign(new Error('Project not found'), { status: 404 });
   if (!eng) throw Object.assign(new Error('Engineer not found'), { status: 404 });
@@ -54,6 +54,8 @@ async function loadContext({ project, building, floor, engineer, activities, sco
     project: proj, engineer: eng, now: new Date(), scope: scope || 'location', initiator: initiator || 'admin',
     workingDays: proj.settings?.workingDays?.length ? proj.settings.workingDays : P.DEFAULT_WORKING_DAYS,
     checksMode: proj.settings?.checks || undefined,
+    // end-of-shift report: today's figure is this shift's own work (the other shift reports its own)
+    shiftReport: purpose === 'productivity',
   };
 
   if (scope === 'engineer') {
@@ -172,4 +174,4 @@ async function applyOne(op, conv, at, createdItems) {
   }
 }
 
-module.exports = { loadContext, applyOps };
+module.exports = { loadContext, applyOps, promisesFor };

@@ -121,17 +121,21 @@ test('day 1 call stores data, day 2 call asks from stored data', () => {
   const r2 = runCall(db, day2, [
     'yes resolved, helmets issued',
     'ji nahi, only 2 carpenters came',
-    'Contractor sent workers to another site, balance 3 by 21 Nov',
-    'Haan, plywood aa gaya, props bhi aa gaye',
     '95%',
   ], !!process.env.SHOW);
   const ai = r2.transcript.filter(([w]) => w === 'AI').map(([, t]) => t).join('\n');
-  assert.match(ai, /Plywood and props required/);
+  // the plywood is due on a later day: not asked about today
+  assert.doesNotMatch(ai, /Plywood and props required/);
   assert.match(ai, /Manpower shortage/);
+  // not resolved by its date: escalated to the office, no new date asked
+  assert.match(ai, /Sorry that "Manpower shortage: Need 5 more carpenters" is still not resolved\. I have informed the project office/);
+  assert.doesNotMatch(ai, /new expected date/);
   assert.match(ai, /was 85% completed/);
-  assert.equal(db.openItems[0].status, 'closed');
+  assert.equal(db.openItems[0].status, 'open', 'plywood: still open, asked on its date');
   assert.equal(db.openItems[2].status, 'closed');
-  assert.equal(db.openItems[1].postponeCount, 1);
+  assert.equal(db.openItems[1].awaitingOffice, true);
+  assert.equal(db.openItems[1].escalate, true);
+  assert.equal(db.openItems[1].postponeCount || 0, 0);
 });
 
 test('conflict with backend record is flagged', () => {
@@ -179,4 +183,114 @@ test('follow-ups: items raised today are not asked again the same day; at most 3
   const s = r.state;
   const asked = s.agenda.filter((x) => x.type === 'openItem').map((x) => x.ref);
   assert.deepEqual(asked, ['old0', 'old1', 'old2']);
+});
+
+test('a completion date that has already passed is not taken: next year? and the reason when it is far off', () => {
+  const now = new Date(2026, 11, 7, 10);
+  const mk = () => {
+    const db = baseDb();
+    db.milestones = [];
+    db.workItems = [{ _id: 'w1', activity: 'Plaster', progress: 40, status: 'in_progress', progressUpdatedAt: new Date(2026, 11, 6) }];
+    return db;
+  };
+  const ai = (r) => r.transcript.filter(([w]) => w === 'AI').map(([, t]) => t);
+
+  // more than a week back: "do you mean next year?" — then the reason is asked
+  let r = runCall(mk(), now, ['45%', 'no', '20 sep', 'yes', 'plaster material from the vendor is late']);
+  let msgs = ai(r);
+  assert.match(msgs[3], /20 Sept? has already passed — today is 7 Dec\. Do you mean 20 Sept? 2027 \(next year\)\?/);
+  assert.match(msgs[4], /What is the reason it will take until then\?/);
+  assert.doesNotMatch(msgs[5], /already passed|reason/);
+  const f = r.records.find((x) => x.field === 'forecast_date');
+  assert.equal(new Date(f.value).getFullYear(), 2027);
+  assert.equal(r.records.find((x) => x.field === 'date_reason').value, 'plaster material from the vendor is late');
+
+  // the reason in the same reply: not asked again
+  r = runCall(mk(), now, ['45%', 'no', '20 sep', 'haan 20 sep 2027 kyunki client ne floor hand over nahi kiya']);
+  msgs = ai(r);
+  assert.doesNotMatch(msgs[4], /reason|already passed/);
+  assert.ok(r.records.some((x) => x.field === 'date_reason'));
+
+  // within a week back: only the new date, no reason
+  r = runCall(mk(), now, ['45%', 'no', '3 dec', '15 dec']);
+  msgs = ai(r);
+  assert.match(msgs[3], /3 Dec has already passed — today is 7 Dec\. What is the new expected date\?/);
+  assert.doesNotMatch(msgs[4], /reason|already passed/);
+  assert.ok(!r.records.some((x) => x.field === 'date_reason'));
+  assert.equal(new Date(r.records.find((x) => x.field === 'forecast_date').value).getDate(), 15);
+});
+
+test('"no its 678" right after a total corrects that total — it is not the answer to the next question', () => {
+  const now = new Date(2026, 11, 7, 11, 27);
+  const mk = (sameDay = true) => {
+    const db = baseDb();
+    db.milestones = [];
+    db.workItems = [{ _id: 'w1', activity: 'Pile installation', measure: 'quantity', unit: 'piles', quantity: 1308, completedQuantity: 674, dailyTarget: 5, lastDailyQuantity: 14,
+      lastUpdateAt: sameDay ? new Date(2026, 11, 7, 11, 0) : new Date(2026, 11, 5, 17), progressUpdatedAt: new Date(2026, 11, 7, 11, 0), status: 'in_progress' }];
+    return db;
+  };
+  const ai = (r) => r.transcript.filter(([w]) => w === 'AI').map(([, t]) => t);
+
+  // the pasted chat: "0" for the latest total means nothing more since the last update; today's figure is said
+  let db = mk();
+  let r = runCall(db, now, ['0']);
+  assert.match(ai(r)[1], /^Good, 14 piles today \(total 674\) — that is 9 piles above the planned target of 5\./);
+
+  // a total, then "no its 678": the total is corrected, nothing is taken as tomorrow's production
+  db = mk(false);
+  r = runCall(db, now, ['680', 'no its 678']);
+  let msgs = ai(r);
+  assert.match(msgs[2], /^Corrected — 678 piles in total \(earlier noted 680\)\./);
+  assert.equal(db.workItems[0].completedQuantity, 678);
+  assert.ok(!r.records.some((x) => x.field === 'tomorrow_target' && x.value === 678));
+  assert.ok(r.records.some((x) => x.field === 'quantity_correction' && x.value === 678 && x.previousValue === 680));
+
+  // a real answer that starts with "no" is an answer, not a correction
+  db = mk(false);
+  r = runCall(db, now, ['676', 'no labour, only 2 came']);
+  assert.ok(!r.records.some((x) => x.field === 'quantity_correction'));
+  assert.equal(db.workItems[0].completedQuantity, 676);
+});
+
+test('the pasted chat: "sorry i want to say 678" corrects the total; tomorrow must be achievable', () => {
+  const now = new Date(2026, 11, 7, 11, 44);
+  const mk = () => {
+    const db = baseDb();
+    db.milestones = [];
+    db.workItems = [{ _id: 'w1', activity: 'Pile installation', measure: 'quantity', unit: 'piles', quantity: 1308, completedQuantity: 674, dailyTarget: 5, lastDailyQuantity: 14,
+      lastUpdateAt: new Date(2026, 11, 7, 11, 0), progressUpdatedAt: new Date(2026, 11, 7, 11, 0), status: 'in_progress' }];
+    return db;
+  };
+  const ai = (r) => r.transcript.filter(([w]) => w === 'AI').map(([, t]) => t);
+
+  let db = mk();
+  let r = runCall(db, now, ['0', 'sorry i want to say 678', 'yes', '6']);
+  let msgs = ai(r);
+  assert.match(msgs[2], /^Corrected — 678 piles in total \(earlier noted 674\)\./);
+  assert.match(msgs[3], /^Good, 18 piles today \(total 678\)/);
+  assert.equal(db.workItems[0].completedQuantity, 678, 'the confirmed total is not added again');
+  assert.ok(!r.records.some((x) => x.field === 'tomorrow_target' && x.value === 678), '678 is not tomorrow\'s production');
+  assert.equal(db.workItems[0].tomorrowTarget, 6);
+
+  // tomorrow more than what is left: not possible, asked again
+  db = mk();
+  r = runCall(db, now, ['674', '678', '6']);
+  msgs = ai(r);
+  assert.match(msgs[2], /Only 634 piles of pile installation are left in the total scope, so 678 piles tomorrow is not possible/);
+  assert.equal(db.workItems[0].tomorrowTarget, 6);
+
+  // more than double the plan: "how will you achieve it?" — the answer is noted with the figure
+  db = mk();
+  r = runCall(db, now, ['674', '15', 'two more rigs are coming from the other site']);
+  msgs = ai(r);
+  assert.match(msgs[2], /The planned target for tomorrow is 5 piles, and 15 piles is more than double that\. How will you achieve it/);
+  assert.equal(db.workItems[0].tomorrowTarget, 15);
+  assert.ok(r.records.some((x) => x.field === 'tomorrow_plan_basis' && /two more rigs/.test(x.value)));
+
+  // the explanation in the same reply: noted, not asked
+  db = mk();
+  r = runCall(db, now, ['674', 'two more rigs are coming from the other site so we will do 15']);
+  msgs = ai(r);
+  assert.doesNotMatch(msgs[2], /How will you achieve/);
+  assert.equal(db.workItems[0].tomorrowTarget, 15);
 });

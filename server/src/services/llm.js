@@ -235,6 +235,7 @@ async function normalizeAnswer(question, answer, today = new Date()) {
   const system =
     'You convert a construction site engineer\'s reply (English, Hindi or Hinglish) into ONE short plain-English sentence. ' +
     'Keep every fact and do not add any. Write percentages as N%, calendar dates as YYYY-MM-DD, durations as "N days". ' +
+    'A date said without a year is in the current year, even if it has already passed: never move it to next year. ' +
     'If the reply means yes or no, start with "Yes," or "No,". If nothing is reported, say "No issue." ' +
     `Today is ${today.toISOString().slice(0, 10)}. Return only the sentence.`;
   try {
@@ -279,6 +280,9 @@ async function reviewAnswer({ question, answer, facts = [], understood = '', exp
     '"contradiction" = the reply contradicts itself or the facts (e.g. work done but no workers or machines, a reason that cannot explain the result, "no progress" but a figure);',
     '"implausible" = a figure far outside what a site can normally do given the facts (e.g. many days of work in one day) — normal day-to-day variation is fine;',
     '"ok" = a real answer to the question. Short but real answers ("20%", "rain", "kal tak", "Ramesh", "not sure", "none") are ok, and so is a reply that answers the question and also gives other site news. When in doubt between ok and a problem, answer "ok".',
+    'Engineers often answer in their own way: indirectly, in Hinglish, with a story around it, or with the cause instead of the plain figure. If the reply contains what was asked, or says why it cannot be given, it is "ok" — "unclear" / "not_answered" are only for replies with nothing usable for this question.',
+    'A reason why the work could not be done or cannot be done (no area / space / work front available, waiting for material or another trade, "how can we do it when …") IS an answer to a question about quantity, progress or the plan: it means no work, and why. That is "ok" — never ask the same question again.',
+    'Likewise, to a "by when?" / date question, a reply that says the date cannot be given yet and what it depends on (e.g. "when we get the area, piling first, then excavation, then PCC", "jab drawing aayegi tab") IS an answer: "ok".',
     'Also write "understood": one short line in English of what the engineer actually said (only their own facts, nothing added).',
     'If not "ok", write "followUp": ONE short, polite question in English that brings the engineer back to the question — ask for the missing answer, or ask them to confirm the figure / explain why it happened. Use only numbers that appear in the facts, the question or the reply. Never invent figures, names or dates.',
     'Reply with ONLY a JSON object: {"verdict": "ok"|"unclear"|"not_answered"|"contradiction"|"implausible", "understood": "<line>", "issue": "<a few words>", "followUp": "<question or empty>"}',
@@ -356,11 +360,13 @@ async function interpretAnswer({ question, answer, alternatives = [], history = 
     'Engineers speak Indian English, Hindi or Hinglish and use site terms (shuttering, reinforcement, sariya, PCC, RCC, slab, column, mistri, helper, bar bender, rig, piles, cum, MT, P&M, STS).',
     'Use the conversation so far to understand what the engineer means. Never invent anything: no number, date, quantity, name or detail that the engineer did not say.',
     'Return ONLY a JSON object with these fields:',
-    '"meaning": the reply rewritten as clear, simple English, keeping the engineer\'s own facts and words for figures; fix only words that were obviously misheard given the context; keep dates as said ("tomorrow morning", "next Monday", "12 Dec") without calculating them; keep phrases like "same as yesterday", "not sure", "skip", "all work complete" as they are.',
-    '"kind": "answer" (answers the question), "partial" (answers only part of it), "related" (does not give the figure / date / yes-no asked for, but says something connected to the question: a reason, a condition, a problem behind it, a dependency on other work — e.g. "piling is not finished so excavation cannot start" to "how much excavation tomorrow?"), "unclear" (cannot be understood or too vague), "unrelated" (small talk, nothing to do with the question or the site), "new_topic" (ONLY when the engineer clearly leaves the question\'s subject for a different site matter, e.g. a safety incident; information connected to the question is "related", not new_topic).',
+    '"meaning": the reply rewritten as clear, simple English, keeping the engineer\'s own facts and words for figures; fix only words that were obviously misheard given the context; keep dates as said ("tomorrow morning", "next Monday", "12 Dec") without calculating them; keep phrases like "same as yesterday", "not sure", "skip", "all work complete" as they are. Never add a cause, person or condition the reply does not state — do not carry a reason over from earlier in the conversation (if the reply says the area is not vacant, the meaning is about the area, never about labour).',
+    '"kind": "answer" (answers the question), "partial" (answers only part of it), "answer" also when the reply says the work CANNOT be done at all and why — e.g. "no area is vacant, how can we do PCC?" or "piling is not finished so excavation cannot start" to "how much PCC / excavation?": that means none, with that reason (meaning: "No <work> possible: <the reason in the reply>."); and to a "by when?" question, a reply that says what the date depends on ("when we get the area, then piling, then PCC") is "answer" too, "related" (does not give the figure / date / yes-no asked for, but says something connected to the question that still leaves it open: a reason for less work, a condition, a problem behind it — e.g. "labour kam aaye" to "how much was done today?"), "unclear" (cannot be understood at all — gibberish or filler; an indirect or roundabout reply in the own words of the engineer is NOT unclear), "unrelated" (small talk, nothing to do with the question or the site), "new_topic" (ONLY when the engineer clearly leaves the question\'s subject for a different site matter, e.g. a safety incident; information connected to the question is "related", not new_topic).',
     '"topic": only for new_topic: {"category": one of ' + TOPICS.map((x) => `"${x}"`).join('|') + ', "urgent": true if a person may be hurt or there is a fire, collapse, electric shock or similar emergency, "summary": a few words}.',
-    '"clarify": for unclear, partial or related: ONE short, natural reply in English like a project manager — first a few words showing you understood what they said, then a question that follows on from it and asks only for what is still missing (e.g. "Understood — the piling has to finish first. Will any excavation be possible tomorrow, and if so roughly how many cum?"); otherwise "".',
+    '"clarify": for unclear, partial or related: ONE short, natural reply in English like a project manager — first a few words showing you understood what they said, then a question that follows on from it and asks only for what is still missing (e.g. "Understood — fewer workers came. Roughly how many cum were done today?"); never ask again for a figure when the reply says the work cannot be done; otherwise "".',
     '"fixes": list of {"heard": "...", "meant": "..."} for misheard words you corrected (may be empty).',
+    '"important": true when the reply tells the project office something it needs to know — a figure, quantity, date, progress, a reason or hold-up, a problem, an issue, a shortage, a request, a correction, a safety matter; false when it only greets, thanks, acknowledges ("ok", "haan", "theek hai"), confirms a read-back with yes / no, says "nothing" / "no issue", or is small talk or filler. Only the important replies are kept in the report.',
+    '"note": when important, the point as ONE short line of plain English for the report (e.g. "Excavation: fewer workers came today"), using only what the reply says; otherwise "".',
   ].join(' ');
   const convo = history.slice(-10).map((m) => `${m.role === 'ai' ? 'Chatbot' : 'Engineer'}: ${String(m.text || '').replace(/\s+/g, ' ').slice(0, 300)}`).join('\n');
   const user = [
@@ -395,7 +401,11 @@ async function interpretAnswer({ question, answer, alternatives = [], history = 
       topic = { category: cat, urgent: Boolean(raw.topic.urgent) && cat === 'safety', summary: String(raw.topic.summary || '').slice(0, 160) };
     }
     const fixes = Array.isArray(raw.fixes) ? raw.fixes.filter((f) => f && f.heard && f.meant).slice(0, 8).map((f) => ({ heard: String(f.heard).slice(0, 60), meant: String(f.meant).slice(0, 60) })) : [];
-    return { meaning: meaning || null, kind: raw.kind, topic, clarify: clarify || null, fixes };
+    // the point worth keeping: never with a figure or a month the engineer did not say
+    let note = String(raw.note || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (note && (numbersIn(note).some((x) => !allowed.has(x)) || monthsIn(note).some((m) => !allowedMonths.has(m)))) note = '';
+    const important = typeof raw.important === 'boolean' ? raw.important : null;
+    return { meaning: meaning || null, kind: raw.kind, topic, clarify: clarify || null, fixes, important, note: important ? note || null : null };
   } catch (e) {
     log.warn('llm.interpret_failed', { provider: providerName(), error: e.message });
     return null;

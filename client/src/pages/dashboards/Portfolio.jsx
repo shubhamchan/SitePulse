@@ -1,11 +1,11 @@
 /* Dashboard 1: Portfolio — concrete, slab, slab cycle, program and CSR manpower across buildings. */
 import { Link } from 'react-router-dom';
 import DashboardShell, { DashFilters, Kpi } from '../../components/DashboardShell.jsx';
-import { ChartCard, GroupedBars, LineChart, Gantt } from '../../components/dashCharts.jsx';
+import { ChartCard, GroupedBars, LineChart, Gantt, DelayTrend } from '../../components/dashCharts.jsx';
 import { Badge } from '../../components/ui.jsx';
-import { COLORS, STATUS, RAG_TONE, num, pct, dlong, dshort, mon, NR } from '../../lib/dash.js';
+import { COLORS, STATUS, RAG_TONE, num, pct, dlong, dshort, mon, NR, NR_TITLE } from '../../lib/dash.js';
 import { useDash } from './useDash.js';
-import DataSources from '../../components/DataSources.jsx';
+import BuildingStatus from '../../components/BuildingStatus.jsx';
 
 export default function Portfolio() {
   const d = useDash(() => '/dashboards/portfolio');
@@ -25,15 +25,16 @@ function PortfolioBody({ p }) {
   const ap = p.activityProgress || [];
   const progressCard = ap.length > 0 && (
     <ChartCard title="Progress by building · all floors together" unit="% complete" asOf={p.asOf} note="each building = average of all its activities on all floors">
-      <GroupedBars categories={ap.map((b) => b.building)} format={(v) => num(v, 0)}
+      <GroupedBars height={230} categories={ap.map((b) => b.building)} format={(v) => num(v, 0)}
         series={[{ name: 'Planned till date', color: COLORS.planned, values: ap.map((b) => b.plannedPct) }, { name: 'Actual', color: COLORS.achieved, values: ap.map((b) => b.actualPct) }]} />
       <div className="status-row">{ap.map((b) => <span key={b.building}>{b.building}: <strong>{pct(b.actualPct)}</strong> <span className="muted small">({b.activities} activities · {b.floorCount} floor{b.floorCount === 1 ? '' : 's'}{b.behind ? ` · ${b.behind} behind` : ''})</span></span>)}</div>
     </ChartCard>
   );
-  if (!names.length) return <>{progressCard}{!ap.length && <div className="card card-body muted">No buildings yet. Add activities to a project building, or add a building under <Link to="/buildings">Buildings</Link>.</div>}<DataSources kind="portfolio" sources={p.sources} defaultOpen={!ap.length} /></>;
+  const status = <BuildingStatus rows={p.status} date={p.programDate} />;
+  if (!names.length) return <>{status}{progressCard}{!ap.length && <div className="card card-body muted">No buildings yet. Add activities to a project building, or add a building under <Link to="/buildings">Buildings</Link>.</div>}</>;
   return (
     <>
-      <DataSources kind="portfolio" sources={p.sources} />
+      {status}
       {progressCard}
       <div className="dkpi-row">
         <Kpi label="Concrete till date (m³)" value={`${num(k.concrete.achieved, 0)} / ${num(k.concrete.planned, 0)}`} sub={`Achieved / planned · ${pct(k.concrete.pct)}`} tone={tone(k.concrete.pct)} />
@@ -47,7 +48,7 @@ function PortfolioBody({ p }) {
           <GroupedBars categories={names}
             series={[{ name: 'Planned till date', color: COLORS.planned, values: p.concreteByBuilding.map((b) => b.planned) }, { name: 'Achieved', color: COLORS.achieved, values: p.concreteByBuilding.map((b) => b.achieved) }, { name: 'Expected at planned finish', color: COLORS.expected, values: p.concreteByBuilding.map((b) => b.expected) }]}
             markers={[{ name: 'Total scope', color: COLORS.ink, values: p.concreteByBuilding.map((b) => b.total) }]} />
-          <div className="status-row">{p.concreteByBuilding.map((b) => <span key={b.building}>{b.building}: <Badge label={STATUS[b.status]?.[0] || NR} tone={STATUS[b.status]?.[1] || 'neutral'} /> <span className="source-tag">{b.source === 'activities' ? `activities · ${b.floors || 1} floor${b.floors === 1 ? '' : 's'}` : 'daily reports'}</span></span>)}</div>
+          <div className="status-row">{p.concreteByBuilding.map((b) => <span key={b.building}>{b.building}: <Badge label={STATUS[b.status]?.[0] || NR} tone={STATUS[b.status]?.[1] || 'neutral'} /></span>)}</div>
         </ChartCard>
         <ChartCard title="Slab area by building" unit="m²" asOf={p.asOf} note="marker = total scope">
           <GroupedBars categories={names}
@@ -73,7 +74,7 @@ function PortfolioBody({ p }) {
           <GroupedBars categories={p.slabCycle.byBuilding.map((b) => b.building)} format={(v) => num(v)}
             series={[{ name: `Planned (${p.slabCycle.planned} days)`, color: COLORS.planned, values: p.slabCycle.byBuilding.map(() => p.slabCycle.planned) }, { name: 'Actual average', color: COLORS.achieved, values: p.slabCycle.byBuilding.map((b) => b.average), colors: p.slabCycle.byBuilding.map((b) => (b.variance > 0 ? COLORS.behind : COLORS.achieved)) }]} />
           <div className="table-wrap"><table className="table compact">
-            <thead><tr><th>Building</th><th className="right">Slabs done</th><th className="right">Avg cycle</th><th className="right">Variance</th><th>Planned structure finish</th><th>Expected</th></tr></thead>
+            <thead><tr><th>Building</th><th className="right">Slabs</th><th className="right">Avg cycle</th><th className="right">Variance</th><th title="Planned structure finish">Planned finish</th><th title="Expected structure finish">Expected</th></tr></thead>
             <tbody>{p.slabCycle.byBuilding.map((b) => (
               <tr key={b.building}><td>{b.building}</td><td className="right">{b.slabsDone} / {num(b.slabsTotal, 0)}</td><td className="right">{b.average == null ? '—' : `${num(b.average)} d`}</td><td className={`right ${b.variance > 0 ? 'danger-text' : 'success-text'}`}>{b.variance == null ? '—' : `${b.variance > 0 ? '+' : ''}${num(b.variance)}`}</td><td>{dshort(b.plannedStructureCompletion)}</td><td className={b.expectedStructureCompletion > b.plannedStructureCompletion ? 'danger-text' : ''}>{b.expectedStructureCompletion ? dshort(b.expectedStructureCompletion) : '—'}</td></tr>
             ))}</tbody>
@@ -95,19 +96,29 @@ function PortfolioBody({ p }) {
         </ChartCard>
       </div>
 
-      {p.gantt.length > 0 && <ChartCard title="Program: baseline vs expected" asOf={p.asOf} note="4 phases · red line = today">
-        <Gantt rows={p.gantt.map((g) => ({ label: g.building, phases: g.phases }))} today={p.today} />
+      {p.gantt.length > 0 && <ChartCard title="Program: baseline vs expected" asOf={p.programDate || p.asOf} note="red = days late beyond the baseline · red line = today">
+        <Gantt rows={p.gantt.map((g) => ({ label: g.building, phases: g.phases }))} today={p.programDate || p.today} />
         <div className="table-wrap">
           <table className="table compact">
-            <thead><tr><th>Building</th>{[1, 2, 3, 4].map((n) => <th key={n}>Phase {n}</th>)}</tr></thead>
+            <thead><tr><th>Building</th>{[1, 2, 3, 4].map((n) => <th key={n}>Phase {n}</th>)}<th>Handover</th></tr></thead>
             <tbody>{p.gantt.map((g) => (
               <tr key={g.building}><td>{g.building}</td>{g.phases.map((ph) => (
-                <td key={ph.phase} className="small">{dshort(ph.start)} – {dshort(ph.finish)}{ph.delayDays > 0 && <div className="danger-text">expected {dshort(ph.expectedFinish)} (+{ph.delayDays} d)</div>}</td>
-              ))}</tr>
+                <td key={ph.phase} className="small">{dshort(ph.start)} – {dshort(ph.finish)}
+                  {ph.finished && <div className={ph.delayDays > 0 ? 'danger-text' : 'success-text'}>finished {dshort(ph.finishedOn)}{ph.delayDays > 0 ? ` (+${ph.delayDays} d)` : ''}</div>}
+                  {!ph.finished && ph.delayDays > 0 && <div className="danger-text">expected {dshort(ph.expectedFinish)} (+{ph.delayDays} d){ph.basis === 'open' ? ' · not finished' : ''}</div>}
+                </td>
+              ))}
+                <td className="small">{g.delay ? <>planned {dshort(g.delay.plannedHandover)}<div className={g.delay.days > 0 ? 'danger-text' : 'success-text'}>{g.delay.days > 0 ? `expected ${dshort(g.delay.expectedHandover)} (+${g.delay.days} d)` : 'on plan'}</div>{g.delay.change?.week > 0 && <div className="danger-text">+{g.delay.change.week} d in the last 7 days</div>}</> : '—'}</td>
+              </tr>
             ))}</tbody>
           </table>
         </div>
       </ChartCard>}
+      {p.gantt.some((g) => g.trend?.dates?.length > 1) && (
+        <ChartCard title="Delay day by day" unit="days behind the baseline handover" asOf={p.programDate || p.asOf} note="0 = on plan · a line that climbs means the building loses another day every day">
+          <DelayTrend lines={p.gantt.filter((g) => g.trend?.dates?.length).map((g, i) => ({ name: g.building, color: [COLORS.behind, COLORS.expected, COLORS.planned, COLORS.watch, COLORS.achieved, COLORS.ink][i % 6], dates: g.trend.dates, values: g.trend.handover }))} />
+        </ChartCard>
+      )}
 
       <h3 className="dash-section">CSR manpower</h3>
       <div className="dash-stack">
@@ -118,11 +129,12 @@ function PortfolioBody({ p }) {
               <tbody>{p.manpower.rows.map((r) => (
                 <tr key={`${r.building}-${r.trade}`}>
                   <td>{r.building}</td><td>{r.tradeLabel}</td><td className="small">{r.plannedQtyText}</td><td className="small">{r.normText}</td>
-                  <td className="right">{r.required == null ? '—' : num(r.required)}</td><td className="right">{r.available == null ? <span className="nr">{NR}</span> : num(r.available)}</td>
+                  <td className="right">{r.required == null ? '—' : num(r.required)}</td><td className="right">{r.available == null ? <span className="nr" title={NR_TITLE}>{NR}</span> : num(r.available)}</td>
                   <td className={`right ${r.gap > 0 ? 'danger-text' : ''}`}>{r.gap == null ? '—' : num(r.gap)}</td>
                   <td className="right">{r.availablePct == null ? '—' : <Badge label={pct(r.availablePct)} tone={RAG_TONE[r.rag] || 'neutral'} />}</td>
                 </tr>
-              ))}</tbody>
+              ))}
+              {!p.manpower.rows.length && <tr><td colSpan={8} className="table-empty">No manpower figures for this period.</td></tr>}</tbody>
             </table>
           </div>
         </ChartCard>

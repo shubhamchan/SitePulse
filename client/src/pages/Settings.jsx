@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { FaWhatsapp } from 'react-icons/fa';
-import { FiCheckCircle, FiCircle, FiSend, FiCopy, FiExternalLink, FiCpu, FiPhone, FiClock } from 'react-icons/fi';
+import { FiCheckCircle, FiCircle, FiSend, FiCopy, FiExternalLink, FiCpu, FiPhone, FiClock, FiAlertTriangle, FiXCircle } from 'react-icons/fi';
 import { api } from '../lib/api.js';
 import { useAsync } from '../lib/useAsync.js';
 import { fmtDT } from '../lib/format.js';
@@ -142,10 +142,7 @@ function Integrations({ integ, copy }) {
           <AiStatus llm={integ.llm} />
         </ServiceTile>
         <ServiceTile icon={FiPhone} title="Phone calls (Twilio Voice)" on={v.enabled} optional>
-          {v.enabled ? <>Calling from <code>{v.fromNumber}</code>, voice <code>{v.voiceName}</code>. Webhooks: <code>{v.webhookBase}</code></> : (
-            <>Needs {['accountSid', 'authToken', 'fromNumber', 'publicBaseUrl'].filter((k) => !v.configured[k]).map((k) => ({ accountSid: 'TWILIO_ACCOUNT_SID', authToken: 'TWILIO_AUTH_TOKEN', fromNumber: 'TWILIO_FROM_NUMBER', publicBaseUrl: 'PUBLIC_BASE_URL (public https address of this server)' }[k])).map((x, i) => <span key={x}>{i ? ', ' : ''}<code>{x}</code></span>)}. Trial accounts can only call numbers verified in the Twilio console.
-              <button className="link small" onClick={() => copy('TWILIO_ACCOUNT_SID=\nTWILIO_AUTH_TOKEN=\nTWILIO_FROM_NUMBER=\nPUBLIC_BASE_URL=https://')}> <FiCopy /> Copy .env lines</button></>
-          )}
+          <VoiceStatus v={v} copy={copy} />
         </ServiceTile>
         <ServiceTile icon={FaWhatsapp} title="WhatsApp (Meta Cloud API)" on={integ.whatsapp.enabled} optional>
           {integ.whatsapp.enabled ? 'Questions and messages can be sent to engineers on WhatsApp.' : 'Set up below to send questions to engineers on WhatsApp.'}
@@ -155,6 +152,51 @@ function Integrations({ integ, copy }) {
         </ServiceTile>
       </div>
     </Card>
+  );
+}
+
+const CHECK_ICON = { ok: FiCheckCircle, warn: FiAlertTriangle, fail: FiXCircle };
+
+/** Twilio phone calls: what is set up, how to set it up, and a check of every requirement of a real call. */
+function VoiceStatus({ v, copy }) {
+  const [checks, setChecks] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try { setChecks((await api.post('/settings/voice-check')).checks); } catch (e) { setChecks([{ status: 'fail', title: 'Check could not run', detail: e.message }]); } finally { setBusy(false); }
+  };
+  const missing = ['accountSid', 'authToken', 'fromNumber', 'publicBaseUrl'].filter((k) => !v.configured[k])
+    .map((k) => ({ accountSid: 'TWILIO_ACCOUNT_SID', authToken: 'TWILIO_AUTH_TOKEN', fromNumber: 'TWILIO_FROM_NUMBER', publicBaseUrl: 'PUBLIC_BASE_URL' }[k]));
+  return (
+    <>
+      {v.enabled ? <>Calling from <code>{v.fromNumber}</code>, voice <code>{v.voiceName}</code>. Webhooks: <code>{v.webhookBase}</code></> : (
+        <>Not set up: {missing.map((x, i) => <span key={x}>{i ? ', ' : ''}<code>{x}</code></span>)} {missing.length === 1 ? 'is' : 'are'} empty.
+          <button className="link small" onClick={() => copy('TWILIO_ACCOUNT_SID=\nTWILIO_AUTH_TOKEN=\nTWILIO_FROM_NUMBER=\nPUBLIC_BASE_URL=https://')}> <FiCopy /> Copy .env lines</button></>
+      )}
+      <ol className="ai-steps">
+        <li>From <strong>console.twilio.com</strong> copy the Account SID, Auth Token and your Twilio phone number (+1…) into <code>server/.env</code>.</li>
+        <li>Run <code>ngrok http 5000</code> and put the https address it shows into <code>PUBLIC_BASE_URL</code>. Restart the server. A free ngrok address changes each time ngrok starts.</li>
+        <li>Twilio console → Voice → Settings → <strong>Geo permissions</strong> → tick <strong>India</strong> → Save.</li>
+        <li>Trial account: add each engineer's number under Phone Numbers → <strong>Verified Caller IDs</strong>. On the call the engineer presses any key after Twilio's trial message.</li>
+      </ol>
+      <div className="ai-test">
+        <button className="btn btn-secondary btn-sm" onClick={run} disabled={busy}>{busy ? 'Checking…' : 'Check phone call setup'}</button>
+        <span className="muted small">Checks everything a call needs. No call is made.</span>
+      </div>
+      {checks && (
+        <ul className="voice-checks">
+          {checks.map((c) => {
+            const Icon = CHECK_ICON[c.status] || FiCircle;
+            return (
+              <li key={c.title} className={`voice-check ${c.status}`}>
+                <Icon className="voice-check-icon" />
+                <div><strong>{c.title}</strong>{c.detail && <> — {c.detail}</>}{c.fix && <div className="voice-check-fix">What to do: {c.fix}</div>}</div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </>
   );
 }
 

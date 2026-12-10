@@ -7,7 +7,7 @@ import { num, CATEGORY_LABEL } from '../lib/progress.js';
 import { useAuth } from '../lib/auth.jsx';
 import { useAsync } from '../lib/useAsync.js';
 import { useRealtime } from '../lib/realtime.js';
-import { fmtTime, fmtDT, fmtShort, cap } from '../lib/format.js';
+import { fmtTime, fmtDT, fmtShort, cap, aboutActivities } from '../lib/format.js';
 import { Avatar, Badge, ConfirmDialog, ErrorBanner, Spinner, useToast } from '../components/ui.jsx';
 import { FaWhatsapp } from 'react-icons/fa';
 
@@ -189,8 +189,8 @@ export default function CallPage() {
   const ck = conv.checklist; // daily building checklist
   const pct = ck ? Math.round((ck.done.length / Math.max(ck.sections.length, 1)) * 100) : p ? (p.mode === 'agenda' ? Math.round(((p.step - 1) / Math.max(p.total, 1)) * 100) : 100) : 100;
   const onBehalf = isAdmin && String(conv.engineer?._id) !== String(user._id);
-  const actNames = (conv.progressUpdates || []).map((u) => u.activityName);
-  const title = conv.scope === 'building' ? `Daily site report${conv.building ? ` · ${conv.building}` : ''}${conv.reportDate ? ` · ${new Date(`${conv.reportDate}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })}` : ''}` : conv.initiator === 'engineer' && !isAdmin ? 'My site update' : conv.scope === 'engineer' ? `AI update · ${actNames.length ? actNames.join(', ') : 'assigned activities'}` : `Site call · ${conv.building}, ${conv.floor}`;
+  const about = aboutActivities((conv.activities || []).length ? conv.activities : (conv.progressUpdates || []).map((u) => ({ activity: u.activityName })));
+  const title = conv.scope === 'building' ? `Daily site report${conv.building ? ` · ${conv.building}` : ''}${conv.reportDate ? ` · ${new Date(`${conv.reportDate}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' })}` : ''}` : conv.initiator === 'engineer' && !isAdmin ? 'My site update' : conv.scope === 'engineer' ? `AI update · ${about.short || 'assigned activities'}` : `Site call · ${conv.building}, ${conv.floor}`;
   const voiceCall = conv.channel === 'voice';
   const openUpdate = conv.phase === 'open_update'; // engineer describing the day in their own words
 
@@ -203,7 +203,7 @@ export default function CallPage() {
             <div className="call-head-main">
               <Avatar name={engineerName} size={40} />
               <div>
-                <h1 className="call-title">{title}</h1>
+                <h1 className="call-title" title={conv.scope === 'engineer' ? about.full : undefined}>{title}</h1>
                 <div className="muted small">{conv.project?.name} · {engineerName}</div>
               </div>
             </div>
@@ -241,10 +241,14 @@ export default function CallPage() {
                   <div className={`bubble ${m.pending ? 'pending' : ''}`}>{m.text}</div>
                   {m.role === 'engineer' && m.normalized && <div className="check-note heard">Understood as: {m.normalized}</div>}
                   {m.role === 'engineer' && m.check && <CheckNote check={m.check} />}
+                  {isAdmin && m.role === 'engineer' && m.important && m.note && <div className="check-note key-point" title="The chatbot marked this answer as important: it is kept in the report">Important: {m.note}</div>}
                   <div className="bubble-meta">{m.role === 'ai' ? 'Site' : engineerName}{m.via === 'whatsapp' && <span className="via-wa"> · <FaWhatsapp /> WhatsApp</span>} · {m.pending ? 'sending…' : fmtTime(m.at)}</div>
                 </div>
               </div>
             ))}
+            {conv.compactedAt && (
+              <div className="thread-note">Only the important points of this conversation are kept{conv.routineRemoved > 0 ? ` — ${conv.routineRemoved} routine message${conv.routineRemoved === 1 ? '' : 's'} (greetings, "ok", "yes" to a read-back, questions asked again) were left out` : ''}.</div>
+            )}
             {sending && <div className="bubble-row them"><span className="bot-avatar"><FiCpu /></span><div className="bubble typing"><span /><span /><span /></div></div>}
             <div ref={endRef} />
           </div>

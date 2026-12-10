@@ -163,16 +163,18 @@ test('quantity work: less than promised "for tomorrow", and a recovery date that
   r = await say(id, said(rec1));
   assert.match(r.message, /expected production of piling tomorrow|expected production of piling on/);
   await say(id, '10');
-  // that conversation happened on the previous working day
+  // that conversation was the previous working day's report; the recovery date in it was given 4 days ago, so
+  // today is a check-in day for it (10–30 days away: every 3 days — it is not asked again every day)
   const at = new Date(`${prevDay}T12:00:00+05:30`);
-  await M.ProgressUpdate.updateMany({ conversation: id }, { $set: { date: prevDay, reportedAt: at } });
+  const givenAt = inDays(-4);
+  await M.ProgressUpdate.updateMany({ conversation: id }, { $set: { date: prevDay, reportedAt: givenAt } });
   await M.WorkItem.updateOne({ _id: S.piling._id }, { $set: { lastUpdateAt: at, progressUpdatedAt: at } });
 
   ({ id } = await startOn(S.piling._id));
   r = await say(id, '7 piles today');
-  assert.match(r.message, new RegExp(`Good, that is 2 piles above the planned target of 5\\.[\\s\\S]*On ${said(at)} you said you would complete 10 piles of piling today; 7 piles were done\\. What held back the rest\\?`));
+  assert.match(r.message, new RegExp(`Good, 7 piles today — that is 2 piles above the planned target of 5\\.[\\s\\S]*On ${said(givenAt)} you said you would complete 10 piles of piling today; 7 piles were done\\. What held back the rest\\?`));
   r = await say(id, 'rig ka hydraulic pipe phat gaya tha');
-  assert.match(r.message, new RegExp(`On ${said(at)} you said the backlog would be recovered by ${said(rec1)}\\. By when do you now expect to recover this backlog\\?`));
+  assert.match(r.message, new RegExp(`On ${said(givenAt)} you said the backlog would be recovered by ${said(rec1)}\\. By when do you now expect to recover this backlog\\?`));
   const missed = await M.Record.findOne({ conversation: id, field: 'promise_missed_reason' }).lean();
   assert.equal(missed.value, 'rig ka hydraulic pipe phat gaya tha');
   assert.equal(missed.previousValue, 10);
@@ -185,7 +187,7 @@ test('quantity work: less than promised "for tomorrow", and a recovery date that
   assert.equal(moved.value, 'second rig abhi tak nahi aaya');
 });
 
-test('a follow-up item gets a later date with no reason: asked why; with a reason it is not asked again', async () => {
+test('an issue not resolved by its date: escalated to the office (no new date asked); the office reply goes to the engineer', async () => {
   const due = inDays(-2); // was due two days ago
   const item = await M.OpenItem.create({ project: S.project, engineer: S.eng._id, workItem: S.plaster._id, category: 'material', description: 'Arrange sand for Plaster', dueDate: due, status: 'open', raisedOn: P.dayKey(inDays(-5)) });
   let { id } = await startOn(S.plaster._id);
@@ -193,24 +195,72 @@ test('a follow-up item gets a later date with no reason: asked why; with a reaso
   await say(id, 'no issue');
   let r = await say(id, 'not sure');
   assert.match(r.message, /Arrange sand for Plaster.*Has this been resolved\?/);
-  r = await say(id, 'nahi');
-  assert.match(r.message, /What is the reason, and what is the new expected date\?/);
-  const later = inDays(15);
-  r = await say(id, `${said(later)} tak`);
-  assert.match(r.message, new RegExp(`"Arrange sand for Plaster" was expected by ${said(due)}\\. Now you say ${said(later)}, 17 days later\\. What is the reason for this delay\\?`));
-  r = await say(id, 'supplier ki truck strike chal rahi hai');
-  const oi = await M.OpenItem.findById(item._id).lean();
-  assert.equal(P.dayKey(oi.dueDate), P.dayKey(later));
-  assert.ok(oi.updates.some((u) => u.text === `Date moved ${said(due)} → ${said(later)}: supplier ki truck strike chal rahi hai`), JSON.stringify(oi.updates));
+  r = await say(id, 'nahi, abhi tak nahi aaya');
+  assert.match(r.message, /^Sorry that "Arrange sand for Plaster" is still not resolved\. I have informed the project office; as soon as they reply with the reason or a plan, I will pass it on to you\./);
+  assert.doesNotMatch(r.message, /new expected date|By when/i);
+  let oi = await M.OpenItem.findById(item._id).lean();
+  assert.equal(oi.awaitingOffice, true);
+  assert.equal(oi.escalate, true);
+  assert.equal(P.dayKey(oi.dueDate), P.dayKey(due), 'the date is not changed by the chatbot');
+  assert.ok(await M.Record.findOne({ conversation: id, field: 'follow_up_not_resolved' }).lean());
 
-  // a date with its reason in the same answer: nothing more to ask
+  // while it waits for the office, the engineer is not asked about it again
   ({ id } = await startOn(S.plaster._id));
-  await say(id, '25%');
-  await say(id, 'no issue');
-  await say(id, 'not sure');
-  await say(id, 'nahi');
-  r = await say(id, `${said(inDays(20))}, supplier ki truck strike abhi bhi chal rahi hai`);
-  assert.ok(!/reason for this delay/.test(r.message), r.message);
+  const asked = [];
+  for (const a of ['25%', 'no issue', 'not sure', 'no', 'yes']) { const x = await say(id, a); asked.push(x.message); if (x.done) break; }
+  assert.ok(!asked.some((m) => /Arrange sand/.test(m)), asked.join('\n'));
+
+  // it waits in the office's list (to the engineer's chat) until someone replies, even if the alert was missed
+  let wait = await call('GET', '/api/openitems/awaiting-office', { token: S.admin });
+  assert.equal(wait.status, 200, JSON.stringify(wait.data));
+  const w = wait.data.find((x) => String(x._id) === String(item._id));
+  assert.ok(w, 'listed as waiting for the office');
+  assert.equal(String(w.engineer._id), String(S.eng._id));
+
+  // the office replies with the reason and a new date: the engineer gets it at once, as a message
+  const later = inDays(15);
+  const rep = await call('POST', `/api/openitems/${item._id}/office-reply`, { token: S.admin, body: { text: 'Supplier truck strike; sand is coming from the second vendor', dueDate: P.dayKey(later) } });
+  assert.equal(rep.status, 200, JSON.stringify(rep.data));
+  assert.equal(rep.data.sentTo, S.eng.name);
+  const msg = await M.Message.findOne({ engineer: S.eng._id }).sort({ createdAt: -1 }).lean();
+  assert.match(msg.text, /^Update from the project office on "Arrange sand for Plaster": Supplier truck strike; sand is coming from the second vendor New expected date: /);
+  oi = await M.OpenItem.findById(item._id).lean();
+  assert.equal(oi.awaitingOffice, false);
+  assert.equal(P.dayKey(oi.dueDate), P.dayKey(later));
+  assert.ok(rep.data.message && /Update from the project office/.test(rep.data.message.text), 'the chat message comes back to the reply box');
+  wait = await call('GET', '/api/openitems/awaiting-office', { token: S.admin });
+  assert.ok(!wait.data.some((x) => String(x._id) === String(item._id)), 'answered: no longer waiting');
+  assert.equal(oi.officeReply, 'Supplier truck strike; sand is coming from the second vendor');
+  // an engineer cannot send an office reply
+  const engToken = await login(S.eng.email, 'Engineer@12345').catch(() => null);
+  if (engToken) assert.equal((await call('POST', `/api/openitems/${item._id}/office-reply`, { token: engToken, body: { text: 'x' } })).status, 403);
+
+  // 15 days away, given today: next check-in in 3 days — not asked today
+  ({ id } = await startOn(S.plaster._id));
+  const asked2 = [];
+  for (const a of ['30%', 'no issue', 'not sure', 'no', 'yes']) { const x = await say(id, a); asked2.push(x.message); if (x.done) break; }
+  assert.ok(!asked2.some((m) => /Arrange sand/.test(m)), asked2.join('\n'));
+});
+
+test('check-in schedule: a date a month away every 6 days, 10–30 days every 3, under 10 days on the date only', () => {
+  const today = '2026-12-07';
+  const at = (k) => `${P.addDaysKey(today, k)}T06:00:00Z`;
+  // given today
+  assert.equal(P.checkInDue({ date: at(45), givenAt: at(0), today }), false);
+  assert.equal(P.checkInDue({ date: at(20), givenAt: at(0), today }), false);
+  assert.equal(P.checkInDue({ date: at(5), givenAt: at(0), today }), false);
+  // a month+ away: every 6 days
+  assert.equal(P.checkInDue({ date: at(40), givenAt: at(-5), today }), false);
+  assert.equal(P.checkInDue({ date: at(40), givenAt: at(-6), today }), true);
+  // 10–30 days: every 3 days
+  assert.equal(P.checkInDue({ date: at(12), givenAt: at(-2), today }), false);
+  assert.equal(P.checkInDue({ date: at(12), givenAt: at(-3), today }), true);
+  // a check-in counts from the last time it was asked
+  assert.equal(P.checkInDue({ date: at(12), givenAt: at(-6), lastAt: at(-1), today }), false);
+  // under 10 days: only on the date, and every time after it
+  assert.equal(P.checkInDue({ date: at(3), givenAt: at(-4), today }), false);
+  assert.equal(P.checkInDue({ date: at(0), givenAt: at(-4), today }), true);
+  assert.equal(P.checkInDue({ date: at(-2), givenAt: at(-9), today }), true);
 });
 
 test('with AI: the reason for a moved date is judged with the earlier promise in front of the AI', async () => {

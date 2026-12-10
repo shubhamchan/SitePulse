@@ -76,19 +76,144 @@ async function placeCall(conv, engineer, fetchImpl = fetch) {
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const hint = data.code === 21219 || data.code === 21608 ? ' On a Twilio trial account you can only call verified numbers (Twilio console → Verified Caller IDs).' : '';
-    throw new Error(`Twilio rejected the call: ${data.message || res.status}.${hint}`);
+    const fix = CALL_FIXES[data.code] ? ` ${CALL_FIXES[data.code]}` : '';
+    throw new Error(`Twilio rejected the call${data.code ? ` (error ${data.code})` : ''}: ${String(data.message || res.status).replace(/\.+$/, '')}.${fix}`);
   }
   return { sid: data.sid, status: data.status };
 }
 
-/** Validates X-Twilio-Signature: base64(HMAC-SHA1(authToken, url + sorted POST params)). */
+// What to do when Twilio refuses a call (Twilio error codes)
+const NOT_YOUR_NUMBER = 'TWILIO_FROM_NUMBER must be your Twilio number (Twilio console → Phone Numbers → Active numbers), with + and the country code.';
+const CALL_FIXES = {
+  20003: 'Twilio did not accept the Account SID / Auth Token: copy them again from console.twilio.com (a regenerated token replaces the old one).',
+  20404: 'The Account SID was not found: copy it again from console.twilio.com.',
+  20008: 'These are Twilio TEST credentials, which cannot make real calls: use the live Account SID and Auth Token.',
+  21210: NOT_YOUR_NUMBER, 21212: NOT_YOUR_NUMBER, 21606: NOT_YOUR_NUMBER,
+  21211: "The engineer's phone number is not valid: save it as +91 followed by the 10-digit mobile number.",
+  21214: "The engineer's phone number cannot be reached: check the number saved for them.",
+  21215: 'Your Twilio account may not call this country yet: Twilio console → Voice → Settings → Geo permissions → tick India → Save.',
+  21219: 'On a Twilio trial account you can only call verified numbers: Twilio console → Phone Numbers → Verified Caller IDs → add the engineer\'s number.',
+  21608: 'On a Twilio trial account you can only call verified numbers: Twilio console → Phone Numbers → Verified Caller IDs → add the engineer\'s number.',
+};
+
+/** X-Twilio-Signature of a request: base64(HMAC-SHA1(authToken, url + sorted POST params)). */
+function sign(url, params, token = cfg().token) {
+  const data = Object.keys(params || {}).sort().reduce((acc, k) => acc + k + (Array.isArray(params[k]) ? params[k].join('') : params[k]), url);
+  return crypto.createHmac('sha1', token).update(Buffer.from(data, 'utf-8')).digest('base64');
+}
+
+/** Validates X-Twilio-Signature. */
 function verifySignature(url, params, signature, token = cfg().token) {
   if (!token || !signature) return false;
-  const data = Object.keys(params || {}).sort().reduce((acc, k) => acc + k + (Array.isArray(params[k]) ? params[k].join('') : params[k]), url);
-  const expected = Buffer.from(crypto.createHmac('sha1', token).update(Buffer.from(data, 'utf-8')).digest('base64'));
+  const expected = Buffer.from(sign(url, params, token));
   const given = Buffer.from(String(signature));
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
+
+/* ---------- Settings → "Check phone call setup" ----------
+ * Every requirement of a real call, checked one by one, each with what to do when it fails. Read-only on Twilio:
+ * no call is placed. The last check signs a request the way Twilio does and sends it to this server's public
+ * address — so a stopped ngrok, a changed ngrok address or a wrong PUBLIC_BASE_URL shows here, not as a call
+ * that Twilio cuts with "an application error has occurred".
+ */
+const ISO = { 91: 'IN', 1: 'US', 44: 'GB', 971: 'AE', 61: 'AU', 65: 'SG', 977: 'NP' };
+const maskNo = (n) => (n ? `${String(n).slice(0, 3)}…${String(n).slice(-3)}` : '');
+
+async function checkSetup({ engineers = [], fetchImpl = fetch } = {}) {
+  const c = cfg();
+  const out = [];
+  const add = (status, title, detail, fix) => out.push({ status, title, detail: detail || null, fix: status === 'ok' ? null : fix || null });
+
+  // 1. the settings
+  const missing = [['TWILIO_ACCOUNT_SID', c.sid], ['TWILIO_AUTH_TOKEN', c.token], ['TWILIO_FROM_NUMBER', c.from], ['PUBLIC_BASE_URL', c.base]].filter(([, v]) => !v).map(([k]) => k);
+  add(missing.length ? 'fail' : 'ok', 'Settings in server/.env', missing.length ? `Empty: ${missing.join(', ')}` : 'All four are filled in',
+    'Fill them in in server/.env (the folder with server/package.json), save the file and restart the server — it reads them only at start.');
+  if (missing.length) return out;
+  const wrong = [];
+  if (!/^AC[0-9a-f]{32}$/i.test(c.sid)) wrong.push('TWILIO_ACCOUNT_SID starts with AC and has 34 characters');
+  if (!/^\+\d{8,15}$/.test(c.from)) wrong.push('TWILIO_FROM_NUMBER is written like +1XXXXXXXXXX (with +, no spaces)');
+  if (!/^https:\/\//.test(c.base)) wrong.push('PUBLIC_BASE_URL starts with https://');
+  if (/localhost|127\.0\.0\.1|192\.168\./.test(c.base)) wrong.push('PUBLIC_BASE_URL is an internet address (ngrok), not this computer\'s address');
+  if (wrong.length) add('fail', 'Format of the settings', `Check that ${wrong.join('; ')}.`, 'Correct server/.env and restart the server.');
+
+  // 2. the Twilio account
+  const auth = { Authorization: `Basic ${Buffer.from(`${c.sid}:${c.token}`).toString('base64')}` };
+  const get = async (url) => {
+    try {
+      const r = await fetchImpl(url, { headers: auth, signal: AbortSignal.timeout(10000) });
+      return { status: r.status, body: await r.json().catch(() => ({})) };
+    } catch (e) { return { status: 0, error: e.message }; }
+  };
+  const api = `https://api.twilio.com/2010-04-01/Accounts/${c.sid}`;
+  const acc = await get(`${api}.json`);
+  if (acc.status !== 200) {
+    const denied = acc.status === 401 || acc.status === 404;
+    add('fail', 'Twilio account', denied ? 'Twilio did not accept the Account SID / Auth Token' : `Twilio could not be reached (${acc.error || `HTTP ${acc.status}`})`,
+      denied ? 'Copy the Account SID and Auth Token again from console.twilio.com (Account Info). If the token was regenerated, the old one no longer works.' : 'Check that this computer is connected to the internet.');
+    return out;
+  }
+  const trial = acc.body.type === 'Trial';
+  add(acc.body.status === 'active' ? 'ok' : 'fail', 'Twilio account', `${acc.body.status === 'active' ? 'Active' : `Status "${acc.body.status}"`} · ${trial ? 'trial account' : 'paid account'}`,
+    'The account is suspended or closed: open console.twilio.com to see why.');
+
+  // 3. the calling number
+  const own = await get(`${api}/IncomingPhoneNumbers.json?PhoneNumber=${encodeURIComponent(c.from)}`);
+  const num = own.body?.incoming_phone_numbers?.[0];
+  let fromOk = Boolean(num) && num.capabilities?.voice !== false;
+  let fromDetail = num ? `${maskNo(c.from)} is a Twilio number of this account${num.capabilities?.voice === false ? ', but it cannot make voice calls' : ''}` : `${maskNo(c.from)} is not a number of this Twilio account`;
+  if (!num) {
+    const ids = await get(`${api}/OutgoingCallerIds.json?PhoneNumber=${encodeURIComponent(c.from)}`);
+    if (ids.body?.outgoing_caller_ids?.length) { fromOk = true; fromDetail = `${maskNo(c.from)} is a verified caller ID of this account`; }
+  }
+  add(fromOk ? 'ok' : 'fail', 'Calling number (TWILIO_FROM_NUMBER)', fromDetail, NOT_YOUR_NUMBER);
+
+  // 4. calls to the engineers' country (Geo permissions)
+  const iso = ISO[c.countryCode];
+  if (iso) {
+    const geo = await get(`https://voice.twilio.com/v1/DialingPermissions/Countries/${iso}`);
+    if (geo.status === 200) {
+      const name = geo.body.name || iso;
+      add(geo.body.low_risk_numbers_enabled ? 'ok' : 'fail', `Calls to ${name} (Geo permissions)`, geo.body.low_risk_numbers_enabled ? 'Allowed' : `Not allowed: Twilio refuses every call to ${name}`,
+        `Twilio console → Voice → Settings → Geo permissions → tick ${name} → Save.`);
+    }
+  }
+
+  // 5. the engineers' phone numbers (a trial account calls verified numbers only)
+  const noPhone = engineers.filter((e) => !e164(e.phone)).map((e) => e.name);
+  const withPhone = engineers.filter((e) => e164(e.phone));
+  add(withPhone.length ? (noPhone.length ? 'warn' : 'ok') : 'fail', "Engineers' phone numbers",
+    `${withPhone.length} of ${engineers.length} active engineers have a phone number${noPhone.length ? `; missing: ${noPhone.slice(0, 8).join(', ')}${noPhone.length > 8 ? ` and ${noPhone.length - 8} more` : ''}` : ''}`,
+    'Add each engineer\'s mobile number (+91 and 10 digits) on the Engineers page.');
+  if (trial) {
+    const ids = await get(`${api}/OutgoingCallerIds.json?PageSize=100`);
+    const verified = new Set((ids.body?.outgoing_caller_ids || []).map((x) => x.phone_number));
+    const notVerified = withPhone.filter((e) => !verified.has(e164(e.phone))).map((e) => e.name);
+    if (withPhone.length) {
+      add(notVerified.length ? 'fail' : 'ok', 'Trial account: verified numbers', notVerified.length ? `Not verified (Twilio refuses calls to them): ${notVerified.slice(0, 8).join(', ')}${notVerified.length > 8 ? ` and ${notVerified.length - 8} more` : ''}` : 'Every engineer\'s number is verified',
+        'Twilio console → Phone Numbers → Verified Caller IDs → add each number (Twilio calls or texts it a code). Or upgrade the account to call any number.');
+    }
+    add('warn', 'Trial account: "press any key"', 'Every call first plays a short Twilio trial message: the engineer must press any key on the phone, or Twilio ends the call.',
+      'Tell the engineers to press a key when they hear the trial message — or upgrade the Twilio account to remove it.');
+  }
+
+  // 6. Twilio can reach this server (ngrok running, PUBLIC_BASE_URL current) and the webhook signature is accepted
+  const probe = `${c.base}/api/voice/twilio/status?${new URLSearchParams({ conv: '0'.repeat(24), k: urlToken('0'.repeat(24)) })}`;
+  const params = { CallSid: 'CAsetupcheck', CallStatus: 'setup-check' };
+  let reach;
+  try {
+    const r = await fetchImpl(probe, {
+      method: 'POST', body: new URLSearchParams(params).toString(), signal: AbortSignal.timeout(10000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Twilio-Signature': sign(probe, params, c.token) },
+    });
+    const ngrokError = r.headers?.get?.('ngrok-error-code');
+    if (r.status === 204) reach = ['ok', `Twilio can reach this server at ${c.base}`];
+    else if (r.status === 403) reach = ['fail', 'This address reached a server, but it did not accept Twilio\'s signature', 'PUBLIC_BASE_URL must be exactly the https address in front of this server (no extra path or slash), and TWILIO_AUTH_TOKEN the same token as in the Twilio console.'];
+    else reach = ['fail', `${c.base} does not lead to this server (HTTP ${r.status}${ngrokError ? `, ngrok ${ngrokError}` : ''})`, null];
+  } catch (e) {
+    reach = ['fail', `${c.base} could not be reached (${e.cause?.code || e.message})`, null];
+  }
+  add(reach[0], 'Twilio can reach this server (PUBLIC_BASE_URL)', reach[1], reach[2] || 'Start ngrok with "ngrok http 5000", put the https address it shows into PUBLIC_BASE_URL and restart the server. A free ngrok address changes every time ngrok starts.');
+  return out;
 }
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -139,4 +264,4 @@ function mapStatus(callStatus) {
   }[callStatus] || null;
 }
 
-module.exports = { cfg, enabled, e164, unreachableReason, placeCall, verifySignature, askTwiml, endTwiml, speakable, mapStatus, urlToken, checkToken, hookUrl };
+module.exports = { cfg, enabled, e164, unreachableReason, placeCall, sign, verifySignature, checkSetup, askTwiml, endTwiml, speakable, mapStatus, urlToken, checkToken, hookUrl };

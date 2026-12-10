@@ -1,6 +1,6 @@
 /* Constraints dashboard: what holds up the work, grouped into constraint types, and how often each comes back. */
 import { useMemo, useState } from 'react';
-import { FiEdit2, FiList, FiPlus, FiTrash2, FiInfo, FiChevronDown, FiChevronRight } from 'react-icons/fi';
+import { FiEdit2, FiList, FiPlus, FiTrash2 } from 'react-icons/fi';
 import DashboardShell, { Kpi, toQuery } from '../../components/DashboardShell.jsx';
 import { ChartCard, GroupedBars, LineChart, DotTimeline } from '../../components/dashCharts.jsx';
 import { Badge, Field, Modal, Segmented, Spinner, useToast } from '../../components/ui.jsx';
@@ -8,6 +8,7 @@ import { api } from '../../lib/api.js';
 import { useAsync } from '../../lib/useAsync.js';
 import { useRealtime } from '../../lib/realtime.js';
 import { COLORS, num, dlong, dshort } from '../../lib/dash.js';
+import { BuildingStatusLive } from '../../components/BuildingStatus.jsx';
 
 const BAND_TONE = { daily: 'danger', every_2_3_days: 'danger', weekly: 'warning', monthly: 'neutral', once: 'neutral' };
 const BAND_COLOR = { daily: COLORS.behind, every_2_3_days: '#E8862A', weekly: '#C99400', monthly: COLORS.planned, once: '#A9B8C9' };
@@ -23,6 +24,8 @@ export default function Constraints() {
     <DashboardShell kind="constraints" exportUrl="/constraints/export.pptx" title="Constraints" subtitle={c ? `${dlong(c.from)} – ${dlong(c.to)} · from the engineers' conversations and daily reports` : ''}
       data={c} loading={d.loading} error={d.error} reload={d.reload} query={query}
       filters={<Filters c={c} value={filters} onChange={setFilters} />}>
+      {/* where each building stands today: current phase from its progress, days late, days left */}
+      <BuildingStatusLive project={filters.project} buildingNames={filters.buildings || []} />
       {c && <Body c={c} reload={() => d.reload({ silent: true })} query={query} />}
     </DashboardShell>
   );
@@ -61,25 +64,10 @@ function Body({ c, reload, query }) {
   const [band, setBand] = useState('');
   const [edit, setEdit] = useState(null);
   const [drill, setDrill] = useState(null);
-  const [howOpen, setHowOpen] = useState(!k.reports);
   const rows = useMemo(() => c.types.filter((t) => (!cat || t.category === cat) && (!band || t.frequency === band)), [c.types, cat, band]);
   const timelineRows = [...rows].filter((t) => t.frequency !== 'once').slice(0, 18);
   return (
     <>
-      <section className="card data-sources no-print">
-        <button type="button" className="ds-head" onClick={() => setHowOpen(!howOpen)}><FiInfo className="inline-icon" /> <strong>How constraints are collected</strong><span className="ds-toggle">{howOpen ? <FiChevronDown /> : <FiChevronRight />}</span></button>
-        {howOpen && (
-          <div className="ds-body">
-            <ul className="ds-how">
-              <li><strong>From the engineers' conversations:</strong> every reason given for a delay or shortfall on an activity ("cement nahi aaya", "rig 3 breakdown", "rain stopped work"), and every issue raised as an action item.</li>
-              <li><strong>From the daily site report:</strong> hindrances, material shortages and P&amp;M breakdowns.</li>
-              <li>Each one is put into a <strong>constraint type</strong> from the engineer's words (material, manpower, machinery, weather, drawings, approvals, payment, power/water, site access, quality, safety). The same constraint at the same place on the same day counts once.</li>
-              <li><strong>How often</strong> = the typical gap (in working days) between the days a constraint was reported: up to 1.5 → <em>Daily</em>, up to 3.5 → <em>Every 2–3 days</em>, up to 9 → <em>Weekly</em>, more → <em>Monthly</em>, one day only → <em>Once</em>. Change the limits in <code>server/src/config/formulas.js</code>.</li>
-              <li><strong>Characterise them your way:</strong> rename a constraint, change its category or merge two into one (✎ in the table), move a single report to another constraint, or add a keyword rule below so the engineers' own words always land in the right constraint.</li>
-            </ul>
-          </div>
-        )}
-      </section>
 
       <div className="dkpi-row dkpi-row-6">
         <Kpi label="Constraints reported" value={num(k.reports, 0)} sub={`${num(k.types, 0)} constraint types`} />
@@ -91,8 +79,8 @@ function Body({ c, reload, query }) {
       </div>
 
       <div className="dash-grid">
-        <ChartCard title="Constraints by category" unit="reports" asOf={c.to} note="use the buttons below to filter the table">
-          <GroupedBars categories={c.byCategory.map((x) => x.label)} format={(v) => num(v, 0)} series={[{ name: 'Reports', color: COLORS.behind, values: c.byCategory.map((x) => x.reports) }, { name: 'Constraint types', color: COLORS.planned, values: c.byCategory.map((x) => x.types) }]} />
+        <ChartCard title="Constraints by category" unit="times reported" asOf={c.to} note="use the buttons below to filter the table">
+          <GroupedBars categories={c.byCategory.map((x) => x.label)} format={(v) => num(v, 0)} series={[{ name: 'Times reported', color: COLORS.behind, values: c.byCategory.map((x) => x.reports) }]} />
           <div className="chip-row no-print">
             <button type="button" className={`chip ${!cat ? 'chip-on' : ''}`} onClick={() => setCat('')}>All</button>
             {c.byCategory.map((x) => <button key={x.key} type="button" className={`chip ${cat === x.key ? 'chip-on' : ''}`} onClick={() => setCat(cat === x.key ? '' : x.key)}>{x.label} · {x.reports}</button>)}

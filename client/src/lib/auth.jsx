@@ -34,7 +34,9 @@ export function AuthProvider({ children }) {
     return me;
   }, []);
 
-  const value = useMemo(() => ({ user, loading, login, logout, isAdmin: user?.role === 'admin' }), [user, loading, login, logout]);
+  // after the user edits their own profile
+  const updateUser = useCallback((me) => setUser((u) => ({ ...u, ...me })), []);
+  const value = useMemo(() => ({ user, loading, login, logout, updateUser, isAdmin: user?.role === 'admin' }), [user, loading, login, logout, updateUser]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

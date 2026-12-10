@@ -13,7 +13,7 @@ const C = {
 const FONT = 'Calibri';
 const RAG = { green: [C.greenLight, C.achieved], amber: [C.amberLight, 'A87900'], red: [C.redLight, C.behind], on_track: [C.greenLight, C.achieved], watch: [C.amberLight, 'A87900'], behind: [C.redLight, C.behind], completed: [C.greenLight, C.achieved], not_started: [C.light, C.muted] };
 const STATUS = { on_track: 'On track', watch: 'Watch', behind: 'Behind', completed: 'Completed', not_started: 'Not started' };
-const NR = 'Not reported';
+const NR = '—'; // a figure not reported: a quiet dash, as on the dashboards
 const n = (v, d = 1) => (v == null || !Number.isFinite(Number(v)) ? NR : Number(v).toLocaleString('en-IN', { maximumFractionDigits: d }));
 const inr = (v) => (v == null ? NR : `₹${Number(v).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`);
 const cr = (v) => (v == null ? NR : `₹${(v / 1e7).toLocaleString('en-IN', { maximumFractionDigits: 2 })} cr`);
@@ -127,7 +127,15 @@ function deck(kind, data, titleText, subtitle) {
         if (bw > 0.5) txt(s, `P${p.phase}`, { x: bx, y: y + 0.12, w: bw, h: rowH * 0.32, fontSize: 9, bold: true, color: C.white, align: 'center', valign: 'middle' });
         const ex = xOf(p.expectedStart); const ew = Math.max(0.05, xOf(F.addDays(p.expectedFinish, 1)) - ex);
         const late = p.delayDays > 0;
-        s.addShape(pres.shapes.RECTANGLE, { x: ex, y: y + 0.16 + rowH * 0.34, w: ew, h: rowH * 0.24, fill: { color: late ? 'FBE3CF' : C.greenLight }, line: { color: late ? C.expected : C.achieved, width: 1, dashType: 'dash' } });
+        const ey = y + 0.16 + rowH * 0.34; const eh = rowH * 0.24;
+        s.addShape(pres.shapes.RECTANGLE, { x: ex, y: ey, w: ew, h: eh, fill: { color: late ? 'FBE4E2' : C.greenLight }, line: { color: late ? C.behind : C.achieved, width: 1, dashType: p.finished ? 'solid' : 'dash' } });
+        // the days beyond the baseline finish in red, with "+N d"
+        if (late) {
+          const ox = Math.max(ex, xOf(F.addDays(p.finish, 1))); const ow = ex + ew - ox;
+          if (ow > 0.02) s.addShape(pres.shapes.RECTANGLE, { x: ox, y: ey, w: ow, h: eh, fill: { color: C.behind }, line: { color: C.behind, width: 0.5 } });
+          const right = ex + ew + 0.7 < 12.9;
+          txt(s, `${p.finished ? '✓ ' : ''}+${p.delayDays} d`, { x: right ? ex + ew + 0.04 : ex + ew - 0.74, y: ey - 0.04, w: 0.7, h: eh + 0.08, fontSize: 9, bold: true, color: right ? C.behind : C.white, align: right ? 'left' : 'right', valign: 'middle' });
+        }
       });
     });
     if (today && today >= from && today <= to) {
@@ -139,8 +147,10 @@ function deck(kind, data, titleText, subtitle) {
     const ly = 6.55;
     s.addShape(pres.shapes.RECTANGLE, { x: 2.3, y: ly, w: 0.35, h: 0.16, fill: { color: C.planned }, line: { color: C.planned } });
     txt(s, 'Baseline program (P1 piling/foundation · P2 structure · P3 PHE/MEP · P4 finishing)', { x: 2.75, y: ly - 0.06, w: 6.5, h: 0.28, fontSize: 10, color: C.muted });
-    s.addShape(pres.shapes.RECTANGLE, { x: 9.3, y: ly, w: 0.35, h: 0.16, fill: { color: 'FBE3CF' }, line: { color: C.expected, dashType: 'dash' } });
-    txt(s, 'Expected', { x: 9.75, y: ly - 0.06, w: 1.4, h: 0.28, fontSize: 10, color: C.muted });
+    s.addShape(pres.shapes.RECTANGLE, { x: 9.3, y: ly, w: 0.35, h: 0.16, fill: { color: C.greenLight }, line: { color: C.achieved, dashType: 'dash' } });
+    txt(s, 'Expected', { x: 9.75, y: ly - 0.06, w: 1.0, h: 0.28, fontSize: 10, color: C.muted });
+    s.addShape(pres.shapes.RECTANGLE, { x: 10.8, y: ly, w: 0.35, h: 0.16, fill: { color: C.behind }, line: { color: C.behind } });
+    txt(s, 'Days late', { x: 11.25, y: ly - 0.06, w: 1.4, h: 0.28, fontSize: 10, color: C.muted });
   };
   return { pres, slide, sec, txt, kpiCards, bullets, bar, line, table, hdr, cell, ragCell, gantt };
 }
@@ -154,16 +164,18 @@ function portfolioDeck(d) {
   const { kpis } = d;
   let s = k.slide('Summary');
   k.kpiCards(s, [
-    { label: 'Concrete till date', value: `${n(kpis.concrete.achieved, 0)} m³`, sub: `Planned ${n(kpis.concrete.planned, 0)} m³ · ${pct(kpis.concrete.pct)} of plan`, tone: kpis.concrete.pct >= 100 ? C.achieved : C.behind },
-    { label: 'Slab area till date', value: `${n(kpis.slab.achieved, 0)} m²`, sub: `Planned ${n(kpis.slab.planned, 0)} m² · ${pct(kpis.slab.pct)} of plan`, tone: kpis.slab.pct >= 100 ? C.achieved : C.behind },
-    { label: 'Average slab cycle', value: `${n(kpis.slabCycle.average)} days`, sub: `Planned ${kpis.slabCycle.planned} days · variance ${kpis.slabCycle.variance == null ? NR : `${kpis.slabCycle.variance > 0 ? '+' : ''}${n(kpis.slabCycle.variance)}`}`, tone: kpis.slabCycle.variance > 0 ? C.behind : C.achieved },
-    { label: 'Manpower (CSR)', value: `${n(kpis.manpower.available, 0)} / ${n(kpis.manpower.required, 0)}`, sub: `Available / required · ${pct(kpis.manpower.pct)}`, tone: kpis.manpower.pct >= 95 ? C.achieved : C.behind },
+    { label: 'Concrete till date', value: `${n(kpis.concrete.achieved, 0)} m³`, sub: `Planned ${n(kpis.concrete.planned, 0)} m³ · ${pct(kpis.concrete.pct)} of plan`, tone: kpis.concrete.pct == null ? undefined : kpis.concrete.pct >= 100 ? C.achieved : C.behind },
+    { label: 'Slab area till date', value: `${n(kpis.slab.achieved, 0)} m²`, sub: `Planned ${n(kpis.slab.planned, 0)} m² · ${pct(kpis.slab.pct)} of plan`, tone: kpis.slab.pct == null ? undefined : kpis.slab.pct >= 100 ? C.achieved : C.behind },
+    { label: 'Average slab cycle', value: `${n(kpis.slabCycle.average)} days`, sub: `Planned ${kpis.slabCycle.planned} days · variance ${kpis.slabCycle.variance == null ? NR : `${kpis.slabCycle.variance > 0 ? '+' : ''}${n(kpis.slabCycle.variance)}`}`, tone: kpis.slabCycle.variance == null ? undefined : kpis.slabCycle.variance > 0 ? C.behind : C.achieved },
+    { label: 'Manpower (CSR)', value: `${n(kpis.manpower.available, 0)} / ${n(kpis.manpower.required, 0)}`, sub: `Available / required · ${pct(kpis.manpower.pct)}`, tone: kpis.manpower.pct == null ? undefined : kpis.manpower.pct >= 95 ? C.achieved : C.behind },
   ]);
   const points = [];
+  for (const x of d.status || []) points.push(statusLine(x));
   for (const b of d.concreteByBuilding) if (b.status === 'behind' || b.status === 'watch') points.push(`${b.building}: concrete ${STATUS[b.status].toLowerCase()} — ${n(b.achieved, 0)} of ${n(b.planned, 0)} m³ planned till date; at the current rate ${n(b.expected, 0)} of ${n(b.total, 0)} m³ by the planned finish.`);
   for (const c of d.slabCycle.byBuilding) if (c.variance > 0) points.push(`${c.building}: average slab cycle ${n(c.average)} days (+${n(c.variance)}); structure expected ${dlong(c.expectedStructureCompletion)} vs planned ${dlong(c.plannedStructureCompletion)}.`);
   for (const r of d.manpower.rows.filter((x) => x.rag === 'red').slice(0, 4)) points.push(`${r.building}: ${r.tradeLabel.toLowerCase()} short by ${n(r.gap)} (${pct(r.availablePct)} of CSR requirement).`);
   k.bullets(s, points.slice(0, 8));
+  statusSlide(k, d.status);
 
   if (d.activityProgress?.length) {
     k.sec('Progress by building');
@@ -208,8 +220,9 @@ function portfolioDeck(d) {
 
   if (d.gantt.length) {
     k.sec('Program');
-    s = k.slide('Program: baseline vs expected', { note: 'Red line = today' });
-    k.gantt(s, d.gantt.map((g) => ({ label: g.building, phases: g.phases })), d.today);
+    const lateOnes = d.gantt.filter((g) => g.delay && g.delay.days > 0).map((g) => `${g.building} +${g.delay.days} d`);
+    s = k.slide('Program: baseline vs expected', { note: `Red = days late · red line = today${lateOnes.length ? ` · handover late: ${lateOnes.join(', ')}` : ''}` });
+    k.gantt(s, d.gantt.map((g) => ({ label: g.building, phases: g.phases })), d.programDate || d.today);
   }
 
   k.sec('Manpower');
@@ -222,39 +235,64 @@ function portfolioDeck(d) {
   return k;
 }
 
+/* where a building stands today, from its progress (shared by both decks) */
+const planText = (x) => (!x.planned ? 'not started' : x.planned.handover ? 'handed over' : `Phase ${x.planned.phase}`);
+function statusLine(x) {
+  if (x.completed) return `${x.building}: all phases finished.`;
+  const pg = x.now.progress ? ` (${pct(x.now.progress.pct)} of ${x.now.progress.unit})` : '';
+  const late = x.delayDays > 0 ? `handover expected ${dlong(x.expectedHandover)}, ${n(x.delayDays, 0)} days late${x.change?.week > 0 ? ` (+${n(x.change.week, 0)} in the last 7 days)` : x.change?.week < 0 ? ` (recovered ${n(-x.change.week, 0)} in the last 7 days)` : ''}` : 'on plan';
+  return `${x.building}: in Phase ${x.now.phase} · ${x.now.name}${pg} while the plan says ${planText(x)}; day ${n(x.dayOfProject, 0)} of ${n(x.plannedDays, 0)}; ${late}.`;
+}
+function statusSlide(k, rows) {
+  if (!rows?.length) return;
+  const s = k.slide('Where each building stands today', { note: 'current phase from the progress (piles, slabs, phases marked finished), not from the baseline calendar' });
+  k.table(s, ['Building', 'Now (from progress)', 'Progress', 'Plan for today', 'Day of project', 'Days left · planned', 'Days left · expected', 'Late by', 'Last 7 days'],
+    rows.map((x) => [
+      k.cell(x.building), k.cell(x.completed ? 'All finished' : `Phase ${x.now.phase} · ${x.now.name}`),
+      k.cell(x.now?.progress ? `${pct(x.now.progress.pct)} · ${n(x.now.progress.done, 0)} / ${n(x.now.progress.total, 0)} ${x.now.progress.unit}` : x.completed ? '' : 'none reported'),
+      k.ragCell(planText(x), x.behindBy > 0 ? 'red' : 'green'), k.cell(`${n(x.dayOfProject, 0)} of ${n(x.plannedDays, 0)}`),
+      k.ragCell(x.daysLeftPlanned < 0 ? `due ${dshort(x.plannedHandover)} (−${n(-x.daysLeftPlanned, 0)})` : `${n(x.daysLeftPlanned, 0)} (${dshort(x.plannedHandover)})`, x.daysLeftPlanned < 0 ? 'red' : 'green'),
+      k.cell(`${n(x.daysLeftExpected, 0)} (${dshort(x.expectedHandover)})`), k.ragCell(x.delayDays > 0 ? `${n(x.delayDays, 0)} days` : 'On plan', x.delayDays > 0 ? 'red' : 'green'),
+      k.cell(x.change?.week == null ? NR : x.change.week > 0 ? `+${n(x.change.week, 0)} d` : x.change.week < 0 ? `−${n(-x.change.week, 0)} d` : 'no change'),
+    ]), { colW: [1.3, 1.9, 1.6, 1.2, 1.1, 1.5, 1.4, 1.1, 1.1], fontSize: 10 });
+}
+
 /* ---------------- Building progress ---------------- */
 function buildingDeck(d) {
   const b = d.building;
   const k = deck('building', d, `Building progress — ${b.name}`, `${b.project || ''} · Engineer: ${b.engineer || NR} · Start ${dlong(b.startDate)} · Planned finish ${dlong(b.plannedFinish)}`);
   const h = d.header;
+  const st = h.status; // where the building stands today, from its progress
   let s = k.slide('Summary');
   k.kpiCards(s, [
-    { label: 'Current phase', value: h.phase ? `Phase ${h.phase.phase}` : b.auto ? 'From activities' : 'Not started', sub: h.phase?.name || '' },
+    { label: 'Current phase (from progress)', value: st?.completed ? 'All finished' : h.phase ? `Phase ${h.phase.phase}` : b.auto ? 'From activities' : 'Not started', sub: st && !st.completed ? `${st.now.name}${st.now.progress ? ` · ${pct(st.now.progress.pct)} of ${st.now.progress.unit}` : ''} · plan: ${planText(st)}` : h.phase?.name || '', tone: st?.behindBy > 0 ? C.behind : undefined },
     { label: 'Overall % complete', value: pct(h.overallPct), sub: h.overallBasis === 'activities' ? `all activities, all floors · planned ${pct(h.overallPlannedPct)}` : 'Piles 20 % · concrete 40 % · slab area 40 %' },
-    { label: 'Days elapsed', value: n(h.daysElapsed, 0), sub: `since ${dshort(b.startDate)}` },
-    { label: 'Days remaining', value: n(h.daysRemaining, 0), sub: `${n(h.workingDaysRemaining, 0)} working days to ${dshort(b.plannedFinish)}` },
+    { label: 'Day of project', value: h.daysElapsed == null ? NR : `Day ${n(h.daysElapsed, 0)}`, sub: `${st ? `of ${n(st.plannedDays, 0)} planned · ` : ''}since ${dshort(b.startDate)}` },
+    { label: 'Days left · planned', value: h.overdueDays > 0 ? `−${n(h.overdueDays, 0)}` : n(h.daysRemaining, 0), sub: h.overdueDays > 0 ? `handover was due ${dshort(b.plannedFinish)}` : `${n(h.workingDaysRemaining, 0)} working days to ${dshort(b.plannedFinish)}`, tone: h.overdueDays > 0 ? C.behind : undefined },
+    ...(h.daysToExpected != null ? [{ label: 'Days left · expected', value: n(h.daysToExpected, 0), sub: `to ${dlong(h.expectedFinish)}${st?.delayDays > 0 ? ` · ${n(st.delayDays, 0)} days late` : ' · on plan'}`, tone: st?.delayDays > 0 ? C.behind : C.achieved }] : []),
   ]);
   const rows = Object.entries(d.metrics).filter(([, m]) => m.summary.total != null).map(([key, m]) => {
     const x = m.summary;
     const u = x.unit;
     return [k.cell({ piles: 'Piles', concrete: 'Concrete', slab: 'Slab area' }[key]), k.cell(`${n(x.total, 0)} ${u}`), k.cell(`${n(x.planned, 0)}`), k.cell(`${n(x.achieved, 0)}`), k.cell(`${n(x.balance, 0)}`), k.cell(n(x.strike, 2)), k.cell(x.asking === Infinity ? 'No days left' : n(x.asking, 2)), k.ragCell(STATUS[x.status] || NR, x.status), k.cell(dshort(x.expectedFinish))];
   });
-  s.addTable([['Quantity', 'Total', 'Planned till date', 'Achieved', 'Balance', 'Strike / day', 'Asking / day', 'Status', 'Expected finish'].map(k.hdr), ...rows], { x: 0.55, y: 3.45, w: 12.2, fontFace: FONT, fontSize: 11, border: { type: 'solid', pt: 0.5, color: C.line }, colW: [1.4, 1.4, 1.5, 1.2, 1.2, 1.2, 1.3, 1.4, 1.6] });
+  if (rows.length) s.addTable([['Quantity', 'Total', 'Planned till date', 'Achieved', 'Balance', 'Strike / day', 'Asking / day', 'Status', 'Expected finish'].map(k.hdr), ...rows], { x: 0.55, y: 3.45, w: 12.2, fontFace: FONT, fontSize: 11, border: { type: 'solid', pt: 0.5, color: C.line }, colW: [1.4, 1.4, 1.5, 1.2, 1.2, 1.2, 1.3, 1.4, 1.6] });
 
   // all activities of the building, all floors counted together
   const A = d.activities;
   if (A?.byType?.length) {
+    // one table, the most behind first, each reason kept short; the chart over time only when there is a history
     k.sec('Activities (all floors)');
-    s = k.slide('Activities: planned vs actual, all floors together', { unit: '% complete', note: `${A.overall.activities} activities on ${A.overall.floorCount} floor(s) · building ${pct(A.overall.actualPct)} done vs ${pct(A.overall.plannedPct)} planned` });
-    k.bar(s, A.byType.map((t) => t.activity), [{ name: 'Planned till date', values: A.byType.map((t) => t.plannedPct) }, { name: 'Actual', values: A.byType.map((t) => t.actualPct) }], [C.planned, C.achieved]);
+    const order = (a, z) => (z.behindFloors || 0) - (a.behindFloors || 0) || (a.variancePts ?? 0) - (z.variancePts ?? 0) || (a.actualPct ?? 0) - (z.actualPct ?? 0);
+    const clip = (t, max) => (t && t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t || '');
+    s = k.slide('Activities, all floors together', { note: `${A.overall.activities} activities on ${A.overall.floorCount} floor(s) · building ${pct(A.overall.actualPct)} done vs ${pct(A.overall.plannedPct)} planned · the most behind first` });
+    k.table(s, ['Activity', 'Floors', 'Done', '% complete', 'Planned %', 'Behind', 'Last reason'],
+      [...A.byType].sort(order).map((t) => [k.cell(t.activity), k.cell(n(t.floors, 0)), k.cell(t.measure === 'quantity' ? `${n(t.done)} / ${n(t.total)} ${t.unit || ''}` : 'avg of floors'), k.cell(pct(t.actualPct)), k.cell(pct(t.plannedPct)), k.ragCell(`${t.behindFloors} of ${t.floors}`, t.behindFloors ? 'red' : 'green'), k.cell(clip(t.lastReason?.text, 70))]),
+      { colW: [2.4, 0.8, 1.8, 1.1, 1.1, 1.0, 4.0], fontSize: 10 });
     if (A.timeline?.length > 1) {
       s = k.slide('Building % complete over time (all activities, all floors)', { unit: '% complete' });
       k.line(s, A.timeline.map((p) => dshort(p.date)), [{ name: 'Planned', color: C.planned, values: A.timeline.map((p) => p.plannedPct) }, { name: 'Actual', color: C.achieved, values: A.timeline.map((p) => p.actualPct) }], []);
     }
-    s = k.slide('Activities, all floors together', { note: 'quantity activities: floors added up · % activities: average of the floors' });
-    k.table(s, ['Activity', 'Floors', 'Done', '% complete', 'Planned %', 'Floors behind', 'Last reason'],
-      A.byType.map((t) => [k.cell(t.activity), k.cell(n(t.floors, 0)), k.cell(t.measure === 'quantity' ? `${n(t.done)} / ${n(t.total)} ${t.unit || ''}` : 'average of floors'), k.cell(pct(t.actualPct)), k.cell(pct(t.plannedPct)), k.ragCell(`${t.behindFloors} of ${t.floors}`, t.behindFloors ? 'red' : 'green'), k.cell(t.lastReason ? t.lastReason.text : '')]),
-      { colW: [2.4, 0.8, 2.0, 1.2, 1.2, 1.3, 3.3], fontSize: 10 });
   }
   if (d.concreteByFloor?.length) {
     k.sec('Concrete');
@@ -312,14 +350,25 @@ function buildingDeck(d) {
     catAxes: [{ catAxisTitle: 'Month' }, { catAxisHidden: true }] });
 
   k.sec('Resources');
-  s = k.slide('Labour by trade', { unit: 'workers', note: d.labour.latestDate ? `Today = ${dshort(d.labour.latestDate)}` : 'Today: Not reported' });
+  const mep = d.labourMep?.shown ? d.labourMep : null; // MEP labour is shown apart from the civil labour
+  s = k.slide(mep ? 'Civil labour by trade' : 'Labour by trade', { unit: 'workers', note: d.labour.latestDate ? `Today = ${dshort(d.labour.latestDate)}` : 'No report for today yet' });
   k.table(s, ['Trade', 'Today', 'Average this month', 'Required (CSR)', 'Gap', 'Available %'], d.labour.rows.map((r) => [k.cell(r.tradeLabel), k.cell(r.today == null ? NR : n(r.today, 0)), k.cell(n(r.avgMonth)), k.cell(r.required == null ? 'No CSR norm' : n(r.required)), k.cell(r.gap == null ? '—' : n(r.gap)), k.ragCell(r.availablePct == null ? '—' : pct(r.availablePct), r.rag)]), { colW: [2.4, 1.6, 2.2, 2.2, 1.6, 2.2] });
   const trend = d.labour.trend.filter((t) => t.total != null);
   if (trend.length) {
-    s = k.slide('Labour trend (last 60 days)', { unit: 'workers per day' });
+    s = k.slide(mep ? 'Civil labour trend (last 60 days)' : 'Labour trend (last 60 days)', { unit: 'workers per day' });
     k.line(s, trend.map((t) => dshort(t.date)), [{ name: 'Total workers', color: C.achieved, values: trend.map((t) => t.total) }], [], { showLegend: false });
   }
-  s = k.slide('Plant & machinery', { note: d.pm.date ? `Latest report ${dshort(d.pm.date)}` : 'Not reported' });
+  if (mep) {
+    const who = mep.todayBy.map((x) => `${x.name} (${x.work}) ${n(x.total, 0)}`).join(' · ');
+    s = k.slide('MEP labour by trade (HVAC · fire fighting · PHE · electrical)', { unit: 'workers', note: mep.latestDate ? `Today = ${dshort(mep.latestDate)} · ${n(mep.today, 0)} workers${who ? ` · ${who}` : ''}` : 'No MEP labour given today yet' });
+    k.table(s, ['Trade', 'Today', 'Average this month'], mep.rows.map((r) => [k.cell(r.tradeLabel), k.cell(r.today == null ? NR : n(r.today, 0)), k.cell(r.avgMonth == null ? NR : n(r.avgMonth))]), { colW: [5, 3.5, 3.7] });
+    const mt = mep.trend.filter((t) => t.total != null);
+    if (mt.length) {
+      s = k.slide('MEP labour trend (last 60 days)', { unit: 'workers per day' });
+      k.line(s, mt.map((t) => dshort(t.date)), [{ name: 'MEP workers', color: C.achieved, values: mt.map((t) => t.total) }], [], { showLegend: false });
+    }
+  }
+  s = k.slide('Plant & machinery', { note: d.pm.date ? `Latest report ${dshort(d.pm.date)}` : 'No report yet' });
   k.table(s, ['Equipment', 'Planned', 'On site', 'Working', 'Breakdown', 'Utilisation %'], d.pm.rows.map((r) => [k.cell(r.type), k.cell(r.planned == null ? '—' : n(r.planned, 0)), k.cell(r.onSite == null ? NR : n(r.onSite, 0)), k.cell(r.working == null ? NR : n(r.working, 0)), k.cell(r.breakdown == null ? NR : n(r.breakdown, 0)), k.ragCell(r.utilisation == null ? '—' : pct(r.utilisation), r.rag)]), { colW: [3, 1.8, 1.8, 1.8, 1.8, 2] });
 
   if (d.concreteByElement.length) {
@@ -336,8 +385,9 @@ function buildingDeck(d) {
   }
   }
   if (d.gantt.length) {
-    s = k.slide('Program: baseline vs expected', { note: 'Red line = today' });
-    k.gantt(s, [{ label: b.name, phases: d.gantt }], d.today);
+    const pd = d.programDelay;
+    s = k.slide('Program: baseline vs expected', { note: `Red = days late · red line = today${pd ? ` · handover planned ${dshort(pd.plannedHandover)}, expected ${dshort(pd.expectedHandover)}${pd.days > 0 ? ` (+${pd.days} days${pd.change?.week > 0 ? `, +${pd.change.week} in the last 7 days` : ''})` : ' (on plan)'}` : ''}` });
+    k.gantt(s, [{ label: b.name, phases: d.gantt }], d.programDate || d.today);
   }
   s = k.slide('Open hindrances');
   k.table(s, ['Hindrance', 'Raised on', 'Days open', 'Responsible'], d.hindrances.map((x) => [k.cell(x.description), k.cell(dlong(x.raisedOn)), k.cell(n(x.daysOpen, 0)), k.cell(x.responsible || '—')]), { colW: [6.5, 2, 1.5, 2.2] });
@@ -356,8 +406,8 @@ function constraintsDeck(d) {
     { label: 'Top category', value: q.topCategory ? q.topCategory.label : '—', sub: q.topCategory ? `${q.topCategory.reports} reports` : '' },
   ]);
   k.bullets(s, d.types.filter((t) => t.frequency !== 'once').slice(0, 8).map((t) => `${t.label} (${t.categoryLabel}) — ${t.frequencyLabel.toLowerCase()}: ${t.days} days, last ${dshort(t.lastSeen)}${t.buildings.length ? ` · ${t.buildings.join(', ')}` : ''}`));
-  s = k.slide('Constraints by category', { unit: 'reports' });
-  k.bar(s, d.byCategory.map((c) => c.label), [{ name: 'Reports', values: d.byCategory.map((c) => c.reports) }, { name: 'Constraint types', values: d.byCategory.map((c) => c.types) }], [C.behind, C.planned]);
+  s = k.slide('Constraints by category', { unit: 'times reported' });
+  k.bar(s, d.byCategory.map((c) => c.label), [{ name: 'Times reported', values: d.byCategory.map((c) => c.reports) }], [C.behind]);
   s = k.slide('How often constraints come back', { unit: 'constraint types', note: 'Daily · Every 2–3 days · Weekly · Monthly · Once' });
   k.bar(s, d.byFrequency.map((b) => b.label), [{ name: 'Constraint types', values: d.byFrequency.map((b) => b.types) }, { name: 'Reports', values: d.byFrequency.map((b) => b.reports) }], [C.behind, C.plannedLight]);
   if (d.trend.series.length) {

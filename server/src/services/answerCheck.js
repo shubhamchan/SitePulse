@@ -62,6 +62,14 @@ function shortReply(t) {
   if (x.length < 3) return true;
   return words(x).length <= 3 && (X.yesNo(x) !== null || X.isUnknown(x) || X.isNothing(x) || /^(ok|okay|theek|thik|done|same)\b/i.test(x));
 }
+/**
+ * A real answer: three words or more, not filler or gibberish. The AI's doubt alone ("unclear", "not answered")
+ * never sends such an answer back — the engineer may say it in his own way. The question engine still asks
+ * again when the one thing the question needs (a figure, a date) is missing.
+ */
+function realAnswer(text) {
+  return !meaningless(text) && words(text).length >= 3;
+}
 const asked = (state) => (Array.isArray(state?._challenged) ? state._challenged : []);
 const budgetLeft = (state, key) => asked(state).length < MAX_PER_CONVERSATION && !asked(state).includes(key);
 
@@ -110,8 +118,16 @@ async function checkWork({ before, after, ctx, answer, expected = '' }) {
   if (!before || !['agenda', 'confirm'].includes(before.mode)) return null;
   // 1. no answer at all: ask again (nothing is noted down — not even as a "correction" to the summary)
   if (meaningless(answer, { phase: before.phase })) return { kind: 'clarify', source: 'rule', code: 'meaningless', followUp: '' };
-  if (CONFIRM_PHASES.test(String(before.phase || ''))) return null; // "yes" / a correction to the summary
+  if (CONFIRM_PHASES.test(String(before.phase || ''))) return null;
+  // a correction of the figure given just before ("sorry, I wanted to say 678"): taken by the engine as such
+  if ((after?.records || []).some((r) => r.field === 'quantity_correction')) return null;
+  // the engine could use the answer (it did not ask the same question again): the AI's doubt alone does not undo that
+  const took = !(after?.state && after.state.idx === before.idx && after.state.phase === before.phase && after.state.mode === before.mode && /^Sorry, I didn't catch/.test(String(after.message || ''))); // "yes" / a correction to the summary
   if (shortReply(answer) || X.isComplete(answer) || X.isUnknown(answer)) return null;
+  // "no area vacant, how can we do PCC?" to a progress / plan question: the reason is the answer (noted as such)
+  if (/^(q_progress|wi_progress|q_tomorrow)$/.test(String(before.phase || '')) && X.explainsNoWork(answer)) return null;
+  // "when we get the area, piling first, then PCC" to "by when?": what the date depends on is the answer
+  if (expected === 'date' && !X.extractDate(answer, new Date(ctx.now)) && X.givesDependency(answer)) return null;
   const id = before.cur ? String(before.cur) : null;
   const w = id && (ctx.workItems || []).find((x) => String(x._id) === id);
   const pu = w ? after?.state?.pu?.[id] || null : null;
@@ -119,12 +135,12 @@ async function checkWork({ before, after, ctx, answer, expected = '' }) {
   if (!w) {
     // a question that is not about one activity (a follow-up item, a check, tomorrow's plan): only "is it an answer?"
     const r = await llm.reviewAnswer({ question: before.lastQuestion, answer, facts: [`Today: ${P.dayKey(ctx.now)}.`], expected });
-    if (r && ['unclear', 'not_answered'].includes(r.verdict)) return { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
+    if (r && ['unclear', 'not_answered'].includes(r.verdict) && !(took && realAnswer(answer))) return { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
     return r ? { kind: 'ok', understood: r.understood, source: 'ai' } : null;
   }
   if (!budgetLeft(before, key)) {
     const r = await llm.reviewAnswer({ question: before.lastQuestion, answer, facts: workFacts(w, pu, ctx), understood: understoodWork(w, pu), expected });
-    if (r && ['unclear', 'not_answered'].includes(r.verdict)) return { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
+    if (r && ['unclear', 'not_answered'].includes(r.verdict) && !(took && realAnswer(answer))) return { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
     return r ? { kind: 'ok', understood: r.understood, source: 'ai' } : null;
   }
 
@@ -146,7 +162,7 @@ async function checkWork({ before, after, ctx, answer, expected = '' }) {
   // AI: is it an answer, and does it make sense against the facts?
   const r = await llm.reviewAnswer({ question: before.lastQuestion, answer, facts: workFacts(w, pu, ctx), understood: understoodWork(w, pu), expected });
   if (!r) return null;
-  if (['unclear', 'not_answered'].includes(r.verdict)) return { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
+  if (['unclear', 'not_answered'].includes(r.verdict)) return took && realAnswer(answer) ? { kind: 'ok', understood: r.understood, source: 'ai' } : { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
   if (r.verdict === 'ok') return { kind: 'ok', understood: r.understood, source: 'ai' };
   return { kind: 'challenge', key, source: 'ai', code: r.verdict, issue: r.issue, followUp: r.followUp, understood: r.understood, value: pu?.currentPercent ?? pu?.todayQuantity ?? null };
 }
@@ -161,7 +177,9 @@ function recent(ctx, pick, n = 7) {
   return vals.length >= 3 ? sum(vals) / vals.length : null;
 }
 function yesterday(ctx) {
-  const recs = [...(ctx.ownRecords?.length ? ctx.ownRecords : ctx.prevRecords || [])].reverse();
+  // an engineer of one kind of work (an MEP engineer's crew is not the civil labour) is compared with their own reports only
+  const ownOnly = ctx.profile && !ctx.profile.all;
+  const recs = [...(ctx.ownRecords?.length || ownOnly ? ctx.ownRecords || [] : ctx.prevRecords || [])].reverse();
   const lab = recs.find((r) => r.labour && typeof r.labour === 'object' && Object.keys(r.labour).length);
   return { labour: lab ? labourTotal(lab.labour) : null, labourDate: lab?.date || null };
 }
@@ -225,7 +243,7 @@ async function checkReport({ before, after, ctx, answer }) {
   // 3. the AI's thinking: an answer to the question? does it fit?
   const r = await llm.reviewAnswer({ question: before?.lastQuestion, answer, facts: reportFacts(was.key, after?.state?.record || {}, ctx), understood: atReadback ? String(after.message || '').replace(/^(Saved\.|Updated\.)\s*/, '') : '' });
   if (!r) return null;
-  if (['unclear', 'not_answered'].includes(r.verdict)) return { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
+  if (['unclear', 'not_answered'].includes(r.verdict)) return realAnswer(answer) ? { kind: 'ok', understood: r.understood, source: 'ai' } : { kind: 'clarify', source: 'ai', code: r.verdict, followUp: r.followUp, understood: r.understood };
   if (r.verdict !== 'ok' && atReadback && budgetLeft(before, key)) return { kind: 'challenge', key, source: 'ai', code: r.verdict, issue: r.issue, followUp: r.followUp, understood: r.understood };
   return { kind: 'ok', understood: r.understood, source: 'ai' };
 }
@@ -251,4 +269,4 @@ function resolve(reply) {
 /** "no, 2 rigs working" → "2 rigs working": the correction without the "no" (which would read as "no piles"). */
 const correctionOf = (reply) => String(reply || '').replace(/^\s*(no|nahi|nahin|nope|galat|wrong|not correct|sahi nahi|incorrect)\b[\s,.:;!-]*(it is|it's|hai|tha|thi)?\s*/i, '').trim() || String(reply || '');
 
-module.exports = { checkWork, checkReport, resolve, correctionOf, meaningless, MAX_CLARIFY, MAX_PER_CONVERSATION, _reportRule: reportRule, _shortReply: shortReply };
+module.exports = { checkWork, checkReport, resolve, correctionOf, meaningless, realAnswer, MAX_CLARIFY, MAX_PER_CONVERSATION, _reportRule: reportRule, _shortReply: shortReply };

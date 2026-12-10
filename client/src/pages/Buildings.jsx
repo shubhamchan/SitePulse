@@ -73,7 +73,7 @@ function CombineFloors({ onDone }) {
   );
 }
 
-const EMPTY = { name: '', projectBuilding: '', concreteSource: 'auto', project: '', engineer: '', startDate: '', plannedFinish: '', phases: [], totals: {}, baseline: { slabsCompleted: [] }, actualStart: {}, monthlyTargets: [], csrNorms: [], plannedPM: [], procurementPlan: [], holidays: [] };
+const EMPTY = { name: '', projectBuilding: '', concreteSource: 'auto', project: '', engineer: '', startDate: '', plannedFinish: '', phases: [], totals: {}, scopeItems: [], baseline: { slabsCompleted: [] }, actualStart: {}, monthlyTargets: [], csrNorms: [], plannedPM: [], procurementPlan: [], holidays: [] };
 const numOrEmpty = (v) => (v === undefined || v === null ? '' : v);
 
 export function BuildingEdit() {
@@ -115,7 +115,8 @@ export function BuildingEdit() {
   const defaultProgram = async () => {
     if (!f.startDate) { toast('Enter the start date first', { type: 'error' }); return; }
     const prog = await api.get(`/buildings/program?start=${f.startDate}`);
-    setF((x) => ({ ...x, phases: prog.map(({ phase, name, work, start, finish }) => ({ phase, name, work, start, finish })), plannedFinish: prog[3].finish }));
+    // a phase already marked finished keeps its date
+    setF((x) => ({ ...x, phases: prog.map(({ phase, name, work, start, finish }) => ({ phase, name, work, start, finish, finishedOn: x.phases.find((o) => Number(o.phase) === phase)?.finishedOn || '' })), plannedFinish: prog[3].finish }));
   };
   const fillMonths = () => {
     const start = f.startDate;
@@ -138,6 +139,7 @@ export function BuildingEdit() {
       holidays: typeof f.holidays === 'string' ? f.holidays.split(/[\s,]+/).filter(Boolean) : f.holidays,
       plannedPM: f.plannedPM.filter((p) => p.type && p.planned !== '' && p.planned !== null && p.planned !== undefined),
       monthlyTargets: f.monthlyTargets.filter((t) => t.month),
+      scopeItems: (f.scopeItems || []).filter((s) => String(s.name || '').trim()),
       csrNorms: f.csrNorms.filter((n) => n.trade && n.manDaysPerUnit !== '' && n.manDaysPerUnit !== null && n.manDaysPerUnit !== undefined),
       procurementPlan: f.procurementPlan.filter((m) => m.material || m.label),
       engineer: f.engineer || null,
@@ -188,12 +190,14 @@ export function BuildingEdit() {
       <Card title="Program phases" actions={<button className="btn btn-ghost" onClick={defaultProgram}><FiRefreshCw /> Use default 24-month program</button>}>
         {!f.phases.length ? <p className="muted">Not set — the default program (phase 1 months 1–6 piling/foundation, 2 months 7–12 structure, 3 months 13–18 PHE/MEP, 4 months 19–24 finishing) is used from the start date.</p> : (
           <div className="table-wrap"><table className="table compact edit-table">
-            <thead><tr><th>Phase</th><th>Name</th><th>Start</th><th>Finish</th></tr></thead>
+            <thead><tr><th>Phase</th><th>Name</th><th>Start (baseline)</th><th>Finish (baseline)</th><th>Finished on (actual)</th></tr></thead>
             <tbody>{f.phases.map((p, i) => (
-              <tr key={p.phase}><td>{p.phase}</td><td><input value={p.name || ''} onChange={(e) => setRow('phases', i, 'name', e.target.value)} /></td><td><input type="date" value={p.start} onChange={(e) => setRow('phases', i, 'start', e.target.value)} /></td><td><input type="date" value={p.finish} onChange={(e) => setRow('phases', i, 'finish', e.target.value)} /></td></tr>
+              <tr key={p.phase}><td>{p.phase}</td><td><input value={p.name || ''} onChange={(e) => setRow('phases', i, 'name', e.target.value)} /></td><td><input type="date" value={p.start} onChange={(e) => setRow('phases', i, 'start', e.target.value)} /></td><td><input type="date" value={p.finish} onChange={(e) => setRow('phases', i, 'finish', e.target.value)} /></td>
+                <td><input type="date" value={p.finishedOn || ''} max={new Date().toISOString().slice(0, 10)} onChange={(e) => setRow('phases', i, 'finishedOn', e.target.value)} aria-label={`Phase ${p.phase} finished on`} /></td></tr>
             ))}</tbody>
           </table></div>
         )}
+        {f.phases.length > 0 && <p className="muted small">Enter "Finished on" when a phase is complete. Until then, a phase past its baseline finish is shown as late on the dashboard, one more day each day. Piling and structure are also closed on their own when all piles / all slabs are reported.</p>}
       </Card>
 
       <div className="grid-2">
@@ -224,8 +228,10 @@ export function BuildingEdit() {
         </Card>
       </div>
 
+      <WorkQuantities rows={f.scopeItems || []} onChange={(rows) => set('scopeItems', rows)} buildingId={isNew ? null : id} />
+
       <Card title="Monthly targets" actions={<><button className="btn btn-ghost" onClick={fillMonths}>Add all program months</button><button className="btn btn-ghost" onClick={() => addRow('monthlyTargets', { month: '' })}><FiPlus /> Month</button></>}>
-        <p className="muted small">When monthly targets are entered they replace the even spread over working days. Invoice is planned only through these targets.</p>
+        <p className="muted small">When monthly targets are entered they replace the even spread over working days. Invoice is planned only through these targets. Each month's plan — with the other work quantities — can also be entered on <Link to={isNew ? '/dashboards/monthly-plan' : `/dashboards/monthly-plan?building=${id}`}>Dashboards → Monthly plan</Link>.</p>
         {f.monthlyTargets.length ? (
           <div className="table-wrap"><table className="table compact edit-table">
             <thead><tr><th>Month</th><th>Piles</th><th>Concrete m³</th><th>Slab area m²</th><th>Invoice ₹</th><th /></tr></thead>
@@ -287,5 +293,60 @@ export function BuildingEdit() {
       <div className="form-actions"><button className="btn btn-primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save building'}</button></div>
       <ConfirmDialog open={archive} title="Archive building?" message="The building disappears from the dashboards and its engineer is unassigned. Its daily records are kept." confirmLabel="Archive" danger onConfirm={doArchive} onClose={() => setArchive(false)} />
     </div>
+  );
+}
+
+const UNITS = ['m²', 'm³', 'nos', 'rmt', 'MT', 'kg'];
+const capital = (x) => String(x || '').replace(/^./, (c) => c.toUpperCase());
+
+/**
+ * The building's other work quantities (raft area, raft concrete, brickwork, plaster …) for the monthly plan: the total,
+ * and where the work done comes from — an activity of the building (every floor added up), or a concrete element.
+ */
+function WorkQuantities({ rows, onChange, buildingId }) {
+  const opts = useAsync(() => (buildingId ? api.get(`/buildings/${buildingId}/activity-names`) : Promise.resolve(null)), [buildingId]);
+  const acts = opts.data?.activities || [];
+  const elements = opts.data?.elements || ['pile cap', 'raft', 'footing', 'column', 'beam', 'slab', 'wall', 'staircase', 'lintel'];
+  const setRow = (i, patch) => onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  const fromOf = (r) => (r.activity ? `a:${r.activity}` : r.element ? `e:${r.element}` : '');
+  const setFrom = (i, val) => {
+    const r = rows[i];
+    if (val.startsWith('a:')) {
+      const a = acts.find((x) => x.name === val.slice(2));
+      setRow(i, { activity: val.slice(2), element: '', name: r.name || val.slice(2), unit: a?.measure === 'quantity' && a.unit ? a.unit : r.unit, total: r.total === '' || r.total == null ? a?.quantity ?? '' : r.total });
+    } else if (val.startsWith('e:')) setRow(i, { element: val.slice(2), activity: '', name: r.name || `${capital(val.slice(2))} concrete`, unit: 'm³' });
+    else setRow(i, { activity: '', element: '' });
+  };
+  return (
+    <Card title="Other work quantities (monthly plan)" actions={<button className="btn btn-ghost" onClick={() => onChange([...rows, { name: '', unit: 'm²', total: '', activity: '', element: '' }])}><FiPlus /> Work</button>}>
+      <p className="muted small">Piles, concrete and slab area come from the totals above. Add the building's other work — raft area, raft concrete, brickwork, plaster … — with its total, and link it to the activity the engineers update: every floor is added up, day and night shift. Work updated in % is turned into the unit with the total. Each month's plan is entered on Dashboards → Monthly plan.</p>
+      {!buildingId && <p className="muted small">Save the building first to link work to its activities.</p>}
+      {rows.length ? (
+        <div className="table-wrap"><table className="table compact edit-table">
+          <thead><tr><th>Work</th><th>Unit</th><th>Total</th><th>Work done comes from</th><th /></tr></thead>
+          <tbody>{rows.map((r, i) => (
+            <tr key={r.key || i}>
+              <td><input value={r.name || ''} onChange={(e) => setRow(i, { name: e.target.value })} placeholder="e.g. Raft area" aria-label="Work" /></td>
+              <td><input list="work-units" value={r.unit || ''} onChange={(e) => setRow(i, { unit: e.target.value })} className="input-unit" aria-label="Unit" /></td>
+              <td><input type="number" min="0" step="any" value={numOrEmpty(r.total)} onChange={(e) => setRow(i, { total: e.target.value })} aria-label="Total" /></td>
+              <td>
+                <select value={fromOf(r)} onChange={(e) => setFrom(i, e.target.value)} aria-label="Work done comes from">
+                  <option value="">Choose…</option>
+                  {(acts.length > 0 || r.activity) && (
+                    <optgroup label="Activity (all floors)">
+                      {acts.map((a) => <option key={a.name} value={`a:${a.name}`}>{a.name} · {a.floors} floor{a.floors === 1 ? '' : 's'}{a.measure === 'quantity' ? (a.unit ? ` · ${a.unit}` : '') : ' · in %'}</option>)}
+                      {r.activity && !acts.some((a) => a.name === r.activity) && <option value={`a:${r.activity}`}>{r.activity}{opts.data ? ' (not found)' : ''}</option>}
+                    </optgroup>
+                  )}
+                  <optgroup label="Concrete element">{elements.map((x) => <option key={x} value={`e:${x}`}>{capital(x)} concrete (m³)</option>)}</optgroup>
+                </select>
+              </td>
+              <td><button className="icon-btn" onClick={() => onChange(rows.filter((_, j) => j !== i))} aria-label="Remove"><FiTrash2 /></button></td>
+            </tr>
+          ))}</tbody>
+        </table></div>
+      ) : <p className="muted">None yet — only piles, concrete and slab area are planned.</p>}
+      <datalist id="work-units">{UNITS.map((u) => <option key={u} value={u} />)}</datalist>
+    </Card>
   );
 }

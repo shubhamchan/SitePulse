@@ -59,6 +59,30 @@ function getQuantity(t, out) {
 /* ------------------------------------------------------------------ */
 /* Agenda: what to ask, in priority order                              */
 /* ------------------------------------------------------------------ */
+/**
+ * An activity the engineer gave a completion date for is not asked about every day: only on its check-in days
+ * (P.checkInDue) and from the date on. An activity with a daily target is still asked every day — its daily
+ * output is the point of the report.
+ */
+function restingUntilDate(w, c) {
+  if (isQty(w) && Number(w.dailyTarget) > 0) return false;
+  const pr = promiseOf(c, w).finish;
+  if (!pr || !pr.date) return false;
+  return !P.checkInDue({ date: pr.date, givenAt: pr.saidAt, lastAt: w.progressUpdatedAt, today: P.dayKey(new Date(c.now)) });
+}
+/**
+ * An open issue is asked about on its check-in days and from its expected date on — not every day.
+ * Without a date: every 3 days. Escalated to the office ("not resolved by its date"): not asked until the office
+ * has replied (the reply and any new date are passed on to the engineer).
+ */
+function followUpToday(o, c) {
+  if (o.awaitingOffice) return false;
+  const today = P.dayKey(new Date(c.now));
+  const last = o.lastAskedAt || (o.updates || []).map((u) => u.at).filter(Boolean).sort((a, b) => new Date(a) - new Date(b)).pop() || o.createdAt;
+  if (!o.dueDate) return !o.lastAskedAt || (new Date(`${today}T00:00:00Z`) - new Date(`${P.dayKey(o.lastAskedAt)}T00:00:00Z`)) / 864e5 >= P.CHECK_IN.midEvery;
+  return P.checkInDue({ date: o.dueDate, givenAt: o.officeReplyAt || last, lastAt: last, today });
+}
+
 function buildAgenda(c) {
   const now = new Date(c.now).getTime();
   const horizon = HORIZON_DAYS * 864e5;
@@ -67,8 +91,12 @@ function buildAgenda(c) {
 
   // Activities: progress vs record and target. An engineer round covers exactly the activities it was started for.
   // An engineer's activities go floor by floor (building, then basement → ground → upper floors → terrace).
-  const work = (c.workItems || [])
-    .filter((w) => w.status !== 'completed' && (c.scope === 'engineer' || w.status === 'in_progress' || t(w.plannedDate) - now < horizon))
+  const open = (c.workItems || [])
+    .filter((w) => w.status !== 'completed' && (c.scope === 'engineer' || w.status === 'in_progress' || t(w.plannedDate) - now < horizon));
+  // activities with a date given earlier rest until their check-in day — unless the conversation was started for
+  // just those activities (then they are what it is about)
+  const awake = open.filter((w) => !restingUntilDate(w, c));
+  const work = (awake.length ? awake : open)
     .sort((a, b) => (c.scope === 'engineer' ? floorOrder(a, b) : t(a.plannedDate) - t(b.plannedDate)))
     .map((w) => ({ type: 'workItem', ref: String(w._id) }));
   // Follow-ups from earlier days (not ones raised today), most overdue first, at most 3 per conversation,
@@ -76,6 +104,7 @@ function buildAgenda(c) {
   const todayKey = P.dayKey(new Date(c.now));
   const followUps = [...(c.openItems || [])]
     .filter((o) => P.dayKey(o.raisedOn || o.createdAt || c.now) < todayKey)
+    .filter((o) => followUpToday(o, c))
     .sort((a, b) => t(a.dueDate) - t(b.dueDate))
     .slice(0, 3)
     .map((o) => ({ type: 'openItem', ref: String(o._id) }));
@@ -235,6 +264,7 @@ function greeting(c) {
   const who = `${g} ${(c.engineer?.name || '').split(' ')[0]} ji.`;
   // short: thanks, then the questions one by one — no list of what is coming
   if (c.initiator === 'engineer') return `Thanks ${(c.engineer?.name || '').split(' ')[0]} for updating. Let's start today's report one by one.`;
+  if (c.lead) return `${who} ${c.lead}`;
   if (c.scope === 'engineer') return `${who} This is Site for ${c.project?.name || 'the project'}. Let's do today's report one by one.`;
   return `${who} This is Site, your project assistant, with today's review for the ${c.floor}, ${c.building} (${c.project?.name || 'project'}).`;
 }
@@ -580,6 +610,38 @@ function afterProgress(w, s, c, p, out, conflict) {
   return { phase: 'wi_reason', text: `Is anything holding up the remaining ${Math.round(100 - p)}% of ${w.activity}?` };
 }
 
+/** The engineer's hold-up for a %-measured activity: noted, followed up as an issue, then the impact / date. */
+function wiHoldUp(w, s, c, t, out) {
+  const reason = X.classifyReason(t)[0] || 'other';
+  s.ctx.reasonText = t.trim();
+  rec(out, s, { category: 'delay', activity: w.activity, field: 'delay_reason', value: t.trim(), unit: reason },
+    `${w.activity} held up: ${t.trim()}`);
+  touchPU(s, out, w, { delayReason: t.trim(), delayCategory: reason, delayed: true });
+  out.ops.push({ op: 'updateWorkItem', id: String(w._id), set: { lastDelayReason: t.trim() } });
+  const category = ['material', 'manpower', 'machinery', 'drawing', 'approval'].includes(reason) ? reason : 'delay';
+  const bi = beginIssue(s, category, t, w.activity, String(w._id));
+  return bi.reuse ? withPrefix(impactQ(w, s, c), bi.prefix) : bi;
+}
+
+/** A reason given where a quantity was asked: noted as the delay reason, as if asked "why?" (never asked again). */
+function qtyBlocker(w, s, c, t, out, next) {
+  const unit = unitOf(w);
+  s.recapNext = `Understood — no ${unit} of ${w._label || w.activity} possible; I have noted the reason.`;
+  if (next && next.phase === 'q_reason') {
+    s.phase = 'q_reason';
+    s.ctx.askedWhy = true; // the answer already is the reason: "Could you share the specific reason" is not asked
+    return qtyStep(w, s, c, t, out);
+  }
+  if (!s.ctx.reasonText) {
+    const reason = getReasons(t, out)[0] || 'other';
+    s.ctx.reasonText = t.trim();
+    rec(out, s, { category: 'delay', activity: w.activity, field: 'delay_reason', value: t.trim(), unit: reason }, `${w.activity} reason: ${t.trim()}`);
+    touchPU(s, out, w, { delayReason: t.trim(), delayCategory: reason, delayed: true });
+    out.ops.push({ op: 'updateWorkItem', id: String(w._id), set: { lastDelayReason: t.trim() } });
+  }
+  return next;
+}
+
 function workItemStep(item, s, c, t, out) {
   const w = byId(c.workItems, item.ref);
   if (!w) return null;
@@ -598,6 +660,13 @@ function workItemStep(item, s, c, t, out) {
       if (p == null && X.isNoChange(t)) p = w.progress || 0;
       if (p == null && X.isNotStarted(t)) p = 0;
       if (p == null && X.isComplete(t) && !namesOtherFloor(t, w, c)) p = 100;
+      if (p == null && X.explainsNoWork(t)) {
+        // "no area vacant, how can we do it?": progress stays where it was, and the answer is the hold-up
+        const next = afterProgress(w, s, c, w.progress || 0, out, false);
+        if (!next || next.phase !== 'wi_reason') return next;
+        s.recapNext = `Understood — no progress on ${w._label || w.activity}; I have noted the reason.`;
+        return wiHoldUp(w, s, c, t, out);
+      }
       if (p == null) {
         if (s.retries++ < 1) return { phase: 'wi_progress', text: `Sorry, I didn't catch a percentage. Roughly how much of ${w.activity} is complete? For example "60%". You can also say "not sure".` };
         rec(out, s, { category: 'progress', activity: w.activity, field: 'progress', value: t.trim(), confirmation: 'verify', flags: ['gap'] },
@@ -642,15 +711,7 @@ function workItemStep(item, s, c, t, out) {
         s.ctx.askedWhy = true;
         return { phase: 'wi_reason', text: `What is the reason?` };
       }
-      const reason = cats[0] || 'other';
-      s.ctx.reasonText = t.trim();
-      rec(out, s, { category: 'delay', activity: w.activity, field: 'delay_reason', value: t.trim(), unit: reason },
-        `${w.activity} held up: ${t.trim()}`);
-      touchPU(s, out, w, { delayReason: t.trim(), delayCategory: reason, delayed: true });
-      out.ops.push({ op: 'updateWorkItem', id: String(w._id), set: { lastDelayReason: t.trim() } });
-      const category = ['material', 'manpower', 'machinery', 'drawing', 'approval'].includes(reason) ? reason : 'delay';
-      const bi = beginIssue(s, category, t, w.activity, String(w._id));
-      return bi.reuse ? withPrefix(impactQ(w, s, c), bi.prefix) : bi;
+      return wiHoldUp(w, s, c, t, out);
     }
     case 'wi_impact':
     case 'wi_impact_amt': {
@@ -696,6 +757,7 @@ function workItemStep(item, s, c, t, out) {
     case 'wi_target_new': {
       const d = X.extractDate(t, now);
       if (d) return wiForecast(w, s, d.date, t, out, c);
+      if (s.ctx.heldBy) return null; // what the date depends on is already noted
       rec(out, s, { category: 'progress', activity: w.activity, field: 'forecast_date', value: t.trim(), kind: 'forecast', confirmation: 'verify', flags: ['gap'] },
         `${w._label || w.activity}: completion date not clear`);
       return null;
@@ -748,7 +810,10 @@ function recoveryApply(w, s, c, d, t, out) {
 
 /** After the reason flow: recovery date if behind plan, then tomorrow's production. */
 function afterReason(w, s, c) {
-  if (s.ctx.behind && !s.ctx.askedRecovery) { s.ctx.askedRecovery = true; return recoveryQ(w, s, c); }
+  // a recovery date given earlier is not asked for again every day: only on its check-in days and from the date on
+  const pr = promiseOf(c, w).recovery;
+  const recoveryResting = pr && pr.date && !P.checkInDue({ date: pr.date, givenAt: pr.saidAt, lastAt: pr.saidAt, today: P.dayKey(new Date(c.now)) });
+  if (s.ctx.behind && !s.ctx.askedRecovery && !recoveryResting) { s.ctx.askedRecovery = true; return recoveryQ(w, s, c); }
   return tomorrowQ(w, c);
 }
 
@@ -777,6 +842,7 @@ function unitMismatch(text, unit) {
 }
 
 function applyQuantity(w, s, c, out, value, kind, { conflict = false, over = false, high = false } = {}) {
+  const ctxBefore = clone(s.ctx || {});
   const unit = unitOf(w);
   const total = Number(w.quantity);
   const prev = Number(w.completedQuantity) || 0;
@@ -790,7 +856,8 @@ function applyQuantity(w, s, c, out, value, kind, { conflict = false, over = fal
     cumulative = prev + value;
   } else {
     cumulative = value;
-    if (s.ctx.sameDay) daily = (Number(w.lastDailyQuantity) || 0) + (value - prev);
+    // later the same day: the day's figure so far plus the new work — in a shift report, only this shift's work
+    if (s.ctx.sameDay) daily = c.shiftReport ? value - prev : (Number(w.lastDailyQuantity) || 0) + (value - prev);
     else daily = continuous ? value - prev : null;
   }
   if (!conflict && cumulative < prev) {
@@ -803,6 +870,8 @@ function applyQuantity(w, s, c, out, value, kind, { conflict = false, over = fal
   const plannedToday = P.targetFor(w, P.dayKey(c.now), c.workingDays);
   if (!high && daily != null && plannedToday > 0 && daily > plannedToday * 3) {
     s.ctx.pendingDaily = daily;
+    s.ctx.pendingValue = value;
+    s.ctx.pendingKind = kind;
     return { phase: 'q_high', text: `${n(daily)} ${unit} in one day is more than three times the daily target of ${n(plannedToday)} ${unit}. Please confirm the quantity completed today.` };
   }
   const flags = [];
@@ -819,6 +888,11 @@ function applyQuantity(w, s, c, out, value, kind, { conflict = false, over = fal
   const shortfall = target != null && daily != null ? target - daily : null;
   const verify = flags.length > 0;
 
+  // the figure just taken: "no, it's 678" on the next turn corrects it (see correctionTurn)
+  s.lastQty = {
+    wId: String(w._id), idx: s.idx, cur: s.cur || null, kind, value, prev, lastDaily: w.lastDailyQuantity ?? null, lastUpdateAt: w.lastUpdateAt || null,
+    ctx: ctxBefore, summaryAt: s.summary.length,
+  };
   rec(out, s, { category: 'progress', activity: w.activity, field: 'cumulative_quantity', value: capped, previousValue: prev, unit, confirmation: verify ? 'verify' : 'unconfirmed', flags },
     `${w._label || w.activity}: ${daily != null ? `${n(daily)} ${unit} today` : `${n(capped - prev)} ${unit} since ${fmt(w.lastUpdateAt)}`}${target != null && daily != null ? ` (target ${n(target)}${shortfall > 0 ? `, shortfall ${n(shortfall)}` : shortfall < 0 ? `, ${n(-shortfall)} above target` : ', target met'})` : ''}; total ${n(capped)} of ${n(total)}`);
   if (daily != null) rec(out, s, { category: 'progress', activity: w.activity, field: 'daily_quantity', value: daily, previousValue: target, unit, confirmation: verify ? 'verify' : 'unconfirmed' });
@@ -859,7 +933,8 @@ function applyQuantity(w, s, c, out, value, kind, { conflict = false, over = fal
     s.ctx.askedRecovery = false;
     return { phase: 'q_reason', text: `As per the plan, ${n(sched.planned)} ${unit} should have been completed by today; the actual is ${n(capped)} (${n(-sched.variance)} behind). What is the main reason for the delay?` };
   }
-  const prefix = daily != null && target ? (daily > target ? `Good, that is ${n(daily - target)} ${unit} above the planned target of ${n(target)}.` : `Good, that meets the planned target of ${n(target)} ${unit}.`) : 'Noted.';
+  const today = daily != null ? `${n(daily)} ${unit} today${kind !== 'daily' ? ` (total ${n(capped)})` : ''}` : null;
+  const prefix = daily != null && target ? (daily > target ? `Good, ${today} — that is ${n(daily - target)} ${unit} above the planned target of ${n(target)}.` : `Good, ${today} — that meets the planned target of ${n(target)} ${unit}.`) : 'Noted.';
   const nextQ = afterReason(w, s, c);
   if (missed) {
     // the plan is met, but not what the engineer said: ask what held back the rest
@@ -885,6 +960,10 @@ function qtyStep(w, s, c, t, out) {
       if (!q) {
         if (X.isNoChange(t)) return applyQuantity(w, s, c, out, s.ctx.askCumulative ? prev : 0, s.ctx.askCumulative ? 'cumulative' : 'daily');
         if (X.isComplete(t) && !namesOtherFloor(t, w, c) && Number(w.quantity) > 0) return applyQuantity(w, s, c, out, Number(w.quantity), 'cumulative', { high: true });
+        if (X.explainsNoWork(t)) {
+          // "no area vacant, how can we do PCC?": nothing done, and the answer is the reason
+          return qtyBlocker(w, s, c, t, out, applyQuantity(w, s, c, out, s.ctx.askCumulative ? prev : 0, s.ctx.askCumulative ? 'cumulative' : 'daily'));
+        }
         if (s.retries++ < 1) return { phase: 'q_progress', text: `Sorry, I didn't catch the number. How many ${unit} ${s.ctx.askCumulative ? 'have been completed in total so far' : 'were completed today'}? For example "15". You can also say "not sure".` };
         rec(out, s, { category: 'progress', activity: w.activity, field: 'cumulative_quantity', value: t.trim(), confirmation: 'verify', flags: ['gap'] }, `${w._label || w.activity}: progress not given`);
         touchPU(s, out, w, { date: P.dayKey(now), previousQuantity: prev, flags: ['gap'], notes: `No quantity given: "${t.trim()}"` });
@@ -902,6 +981,8 @@ function qtyStep(w, s, c, t, out) {
         s.ctx.unitChecked = true;
         return { phase: 'q_progress', text: `${w.activity} is measured in ${unit}, but you mentioned "${wrongUnit}". How many ${unit} ${s.ctx.askCumulative ? 'have been completed in total so far' : 'were completed today'}?` };
       }
+      // "0" asked for the latest total while the record has more: nothing more since the last update
+      if (s.ctx.askCumulative && q.value === 0 && prev > 0 && q.kind !== 'cumulative') return applyQuantity(w, s, c, out, prev, 'cumulative');
       let kind = q.kind || (s.ctx.askCumulative ? 'cumulative' : null);
       if (!kind) kind = inferKind(q.value, prev, Number(w.dailyTarget) || 0, Number(w.quantity));
       if (!kind) {
@@ -940,7 +1021,15 @@ function qtyStep(w, s, c, t, out) {
       const own = canonicalUnit(unit);
       const newFigure = q && (!yes || q.kind || (own && UNIT_WORDS[own].test(t)));
       s.ctx.okHigh = true;
-      return applyQuantity(w, s, c, out, newFigure ? q.value : s.ctx.pendingDaily, newFigure && q.kind === 'cumulative' ? 'cumulative' : 'daily', { high: true, over: Boolean(s.ctx.okOver) && !newFigure });
+      // "yes": the figure as it was reported (a total stays a total — it is not added again)
+      if (!newFigure) {
+        return applyQuantity(w, s, c, out, s.ctx.pendingValue ?? s.ctx.pendingDaily, s.ctx.pendingKind || 'daily', { high: true, over: Boolean(s.ctx.okOver) });
+      }
+      // a new figure: a total when it says so or is at least the recorded total ("678"); otherwise today's
+      // quantity — later the same day that is the whole day's figure, which replaces the earlier one
+      if (q.kind === 'cumulative' || (q.kind !== 'daily' && prev > 0 && q.value >= prev)) return applyQuantity(w, s, c, out, q.value, 'cumulative', { high: true });
+      if (s.ctx.sameDay && !c.shiftReport) return applyQuantity(w, s, c, out, Math.max(0, prev - (Number(w.lastDailyQuantity) || 0)) + q.value, 'cumulative', { high: true });
+      return applyQuantity(w, s, c, out, q.value, 'daily', { high: true });
     }
     case 'q_reason': {
       const cats = getReasons(t, out);
@@ -1039,21 +1128,115 @@ function qtyStep(w, s, c, t, out) {
     }
     case 'q_tomorrow': {
       const q = getQuantity(t, out);
-      const value = q ? q.value : null;
+      const blocked = !q && X.explainsNoWork(t);
+      let value = q ? q.value : blocked ? 0 : null;
+      // "two more rigs are coming, so we will do 15": the figure for tomorrow, not the number of rigs
+      const said = tomorrowFigure(t, unit);
+      if (said != null && !(out.hints && out.hints.quantity != null)) value = said;
+      if (blocked) {
+        // "how can we do PCC when the area is not vacant?": nothing expected tomorrow, and why
+        rec(out, s, { category: 'delay', activity: w.activity, field: 'tomorrow_constraint', value: t.trim(), unit: getReasons(t, out)[0] || 'other', kind: 'forecast' }, `${w._label || w.activity}: tomorrow held up — ${t.trim()}`);
+        if (!s.ctx.reasonText) {
+          s.ctx.reasonText = t.trim();
+          touchPU(s, out, w, { delayReason: t.trim(), delayCategory: getReasons(t, out)[0] || 'other' });
+          out.ops.push({ op: 'updateWorkItem', id: String(w._id), set: { lastDelayReason: t.trim() } });
+        }
+        s.recapNext = `Understood — no ${unit} of ${w._label || w.activity} expected on the next working day; I have noted the reason.`;
+      }
       if (value == null && !X.isUnknown(t) && s.retries++ < 1) return { phase: 'q_tomorrow', text: `Sorry, I didn't catch a number. How many ${unit} do you expect to complete tomorrow? For example "20". You can also say "not sure".` };
-      const target = P.targetFor(w, P.nextWorkingDay(P.dayKey(now), c.workingDays), c.workingDays);
-      const below = value != null && target && value < target;
-      const remaining = Number(w.quantity) - (s.ctx.cumulative ?? prev);
-      const finish = P.forecastFinish({ ...w, completedQuantity: s.ctx.cumulative ?? prev }, value || target, P.dayKey(now), c.workingDays);
-      touchPU(s, out, w, { tomorrowTarget: value, expectedCompletionDate: finish ? `${finish}T00:00:00.000Z` : null, flags: below ? ['below_target'] : [] });
-      if (value != null) out.ops.push({ op: 'updateWorkItem', id: String(w._id), set: { tomorrowTarget: value } });
-      rec(out, s, { category: 'plan', activity: w.activity, field: 'tomorrow_target', value: value ?? t.trim(), previousValue: target, unit, kind: 'forecast', flags: value == null ? ['gap'] : [] },
-        `${w._label || w.activity}: tomorrow ${value != null ? `${n(value)} ${unit}` : 'not given'}${below ? ` (below the target of ${n(target)})` : ''}${remaining > 0 ? `; ${n(remaining)} ${unit} remaining` : ''}`);
-      return null;
+      const check = tomorrowNotRealistic(w, s, c, value);
+      if (check) {
+        // how it will be done is already in the reply ("2 more rigs are coming, so 15"): noted, not asked
+        const words = X.normalizeText(t).replace(/\d[\d,.]*/g, ' ').replace(/[^a-zऀ-ॿ]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+        if (check.phase === 'q_tomorrow_check' && s.ctx.pendingTomorrow === value && words.length >= 5) {
+          rec(out, s, { category: 'plan', activity: w.activity, field: 'tomorrow_plan_basis', value: t.trim(), previousValue: value, unit, kind: 'forecast', confirmation: 'verify' },
+            `${w._label || w.activity}: tomorrow ${n(value)} ${unit} (above the plan) — how: ${t.trim()}`);
+          return tomorrowApply(w, s, c, t, out, value, { checked: true });
+        }
+        return check;
+      }
+      return tomorrowApply(w, s, c, t, out, value);
+    }
+    case 'q_tomorrow_check': {
+      // the engineer explains how the high figure will be done, or gives the right figure
+      const p = s.ctx.pendingTomorrow;
+      const q = getQuantity(t, out);
+      const words = X.normalizeText(t).replace(/\d[\d,.]*/g, ' ').replace(/[^a-zऀ-ॿ]+/g, ' ').trim().split(/\s+/).filter(Boolean);
+      const newFigure = q && q.value !== p && words.length <= 4;
+      if (newFigure) {
+        const again = tomorrowNotRealistic(w, s, c, q.value);
+        if (again) return again;
+        return tomorrowApply(w, s, c, t, out, q.value);
+      }
+      if (getYesNo(t, out) === false && !q && words.length <= 3) {
+        return { phase: 'q_tomorrow_check', text: `Then how many ${unit} do you expect to complete tomorrow?` };
+      }
+      rec(out, s, { category: 'plan', activity: w.activity, field: 'tomorrow_plan_basis', value: t.trim(), previousValue: p, unit, kind: 'forecast', confirmation: 'verify' },
+        `${w._label || w.activity}: tomorrow ${n(p)} ${unit} (above the plan) — how: ${t.trim()}`);
+      return tomorrowApply(w, s, c, t, out, p, { checked: true });
     }
     default:
       return null;
   }
+}
+
+/**
+ * Tomorrow's figure has to be achievable: more than double the planned daily target, or more than what is
+ * left of the scope, is asked about ("how will that be done?") before it is taken. Asked once per figure.
+ */
+function tomorrowNotRealistic(w, s, c, value) {
+  if (value == null || value <= 0) return null;
+  const unit = unitOf(w);
+  const target = P.targetFor(w, P.nextWorkingDay(P.dayKey(new Date(c.now)), c.workingDays), c.workingDays);
+  const remaining = Math.max(0, Number(w.quantity) - (s.ctx.cumulative ?? (Number(w.completedQuantity) || 0)));
+  const asked = s.ctx.tomorrowAsked || [];
+  if (asked.includes(value)) return null;
+  if (Number(w.quantity) > 0 && value > remaining) {
+    s.ctx.tomorrowAsked = [...asked, value];
+    s.ctx.pendingTomorrow = Math.min(value, remaining);
+    return { phase: 'q_tomorrow_check', text: `Only ${n(remaining)} ${unit} of ${w.activity.toLowerCase()} are left in the total scope, so ${n(value)} ${unit} tomorrow is not possible. How many ${unit} do you expect to complete tomorrow?` };
+  }
+  if (target > 0 && value > target * 2) {
+    s.ctx.tomorrowAsked = [...asked, value];
+    s.ctx.pendingTomorrow = value;
+    return { phase: 'q_tomorrow_check', text: `The planned target for tomorrow is ${n(target)} ${unit}, and ${n(value)} ${unit} is more than double that. How will you achieve it (extra machines, more manpower, longer hours)? If the figure was a mistake, just tell me the correct number.` };
+  }
+  return null;
+}
+
+/**
+ * With more than one number in the reply, the one that is tomorrow's figure: next to the unit ("15 piles"),
+ * or after "do / complete / karenge / target"; otherwise the last one. null when no figure is typed.
+ */
+function tomorrowFigure(t, unit) {
+  // read on the figures as typed: "two more rigs" or "do" (Hindi for two) in "we will do 15" are not the figure
+  const x = String(t).toLowerCase();
+  const nums = x.match(/\d[\d,]*(\.\d+)?/g) || [];
+  const num = (v) => Number(String(v).replace(/,/g, ''));
+  if (!nums.length) return null;
+  if (nums.length === 1) return num(nums[0]);
+  const units = '(cum|m3|sqm|m2|mt|tonnes?|tons?|piles?|rmt|kgs?|bags?|nos|numbers?' + (unit ? `|${String(unit).toLowerCase().replace(/[^a-z0-9 ]/g, '')}` : '') + ')';
+  let m = x.match(new RegExp(`(\\d[\\d,]*(?:\\.\\d+)?)\\s*${units}\\b`));
+  if (m) return num(m[1]);
+  m = x.match(/\b(?:do|complete|finish|karenge|kar denge|kar lenge|target|expect|expecting|hoga|honge|ho jayega|ho jayenge)\s+(?:around\s+|about\s+|approx\s+|lagbhag\s+)?(\d[\d,]*(?:\.\d+)?)/);
+  if (m) return num(m[1]);
+  return num(nums[nums.length - 1]);
+}
+
+function tomorrowApply(w, s, c, t, out, value, { checked = false } = {}) {
+  const unit = unitOf(w);
+  const now = new Date(c.now);
+  const prev = Number(w.completedQuantity) || 0;
+  const target = P.targetFor(w, P.nextWorkingDay(P.dayKey(now), c.workingDays), c.workingDays);
+  const below = value != null && target && value < target;
+  const remaining = Number(w.quantity) - (s.ctx.cumulative ?? prev);
+  const finish = P.forecastFinish({ ...w, completedQuantity: s.ctx.cumulative ?? prev }, value || target, P.dayKey(now), c.workingDays);
+  touchPU(s, out, w, { tomorrowTarget: value, expectedCompletionDate: finish ? `${finish}T00:00:00.000Z` : null, flags: below ? ['below_target'] : [] });
+  if (value != null) out.ops.push({ op: 'updateWorkItem', id: String(w._id), set: { tomorrowTarget: value } });
+  const above = value != null && target > 0 && value > target * 2;
+  rec(out, s, { category: 'plan', activity: w.activity, field: 'tomorrow_target', value: value ?? t.trim(), previousValue: target, unit, kind: 'forecast', flags: value == null ? ['gap'] : above ? ['above_plan'] : [], ...(above ? { confirmation: 'verify' } : {}) },
+    `${w._label || w.activity}: tomorrow ${value != null ? `${n(value)} ${unit}` : 'not given'}${below ? ` (below the target of ${n(target)})` : above ? ` (more than double the target of ${n(target)}${checked ? '' : ', not explained'})` : ''}${remaining > 0 ? `; ${n(remaining)} ${unit} remaining` : ''}`);
+  return null;
 }
 
 function wiForecast(w, s, date, t, out, c) {
@@ -1075,11 +1258,26 @@ function openItemStep(item, s, c, t, out) {
     const yn = X.yesNo(t);
     if (yn === true) {
       rec(out, s, { category: o.category, field: 'follow_up_resolved', value: o.description }, `Resolved: ${o.description}`);
-      out.ops.push({ op: 'updateOpenItem', id: String(o._id), set: { status: 'closed', closedAt: iso(c.now) }, push: { text: `Resolved: ${t.trim()}` }, close: true });
+      out.ops.push({ op: 'updateOpenItem', id: String(o._id), set: { status: 'closed', closedAt: iso(c.now), lastAskedAt: iso(c.now) }, push: { text: `Resolved: ${t.trim()}` }, close: true });
       return null;
     }
-    if (yn === false || X.mentionsDelay(t) || /\b(partial|half|aadha|some)\b/i.test(t)) {
-      return { phase: 'oi_new', text: 'What is the reason, and what is the new expected date?' };
+    if (yn === false || X.mentionsDelay(t) || /\b(partial|half|aadha|some|nahi hua|not done|not resolved|pending)\b/i.test(t)) {
+      const short = o.description.length > 90 ? `${o.description.slice(0, 87)}…` : o.description;
+      const due = o.dueDate && P.dayKey(o.dueDate) > P.dayKey(new Date(c.now));
+      if (due) {
+        // a check-in before its date: still being worked on — nothing to escalate yet, the date stays
+        rec(out, s, { category: o.category, field: 'follow_up_in_progress', value: t.trim(), previousValue: iso(o.dueDate), kind: 'forecast' }, `In progress: ${o.description} (expected by ${fmt(o.dueDate)})`);
+        out.ops.push({ op: 'updateOpenItem', id: String(o._id), set: { lastAskedAt: iso(c.now) }, push: { text: `Check-in: ${t.trim()}` } });
+        s.recapNext = `Okay, noted that it is still in progress. I'll check again closer to ${fmt(o.dueDate)}.`;
+        return null;
+      }
+      // its date has come and it is not resolved: no new date is asked — the project office is alerted, and its
+      // reason / plan will be passed on to the engineer
+      rec(out, s, { category: o.category, field: 'follow_up_not_resolved', value: o.description, itemId: String(o._id), previousValue: o.dueDate ? iso(o.dueDate) : undefined, flags: ['escalation'] },
+        `Not resolved${o.dueDate ? ` by ${fmt(o.dueDate)}` : ''}: ${o.description} — escalated to the project office`);
+      out.ops.push({ op: 'updateOpenItem', id: String(o._id), set: { escalate: true, awaitingOffice: true, escalatedAt: iso(c.now), lastAskedAt: iso(c.now) }, push: { text: `Not resolved${o.dueDate ? ` by ${fmt(o.dueDate)}` : ''} (engineer: "${t.trim()}") — escalated to the project office` } });
+      s.recapNext = `Sorry that "${short}" is still not resolved. I have informed the project office; as soon as they reply with the reason or a plan, I will pass it on to you.`;
+      return null;
     }
     if (s.retries++ < 1) return { phase: 'oi_check', text: `Please answer yes or no: has "${o.description.length > 60 ? `${o.description.slice(0, 57)}…` : o.description}" been resolved?` };
     rec(out, s, { category: o.category, field: 'follow_up_status', value: t.trim(), confirmation: 'verify', flags: ['gap'] }, `Unclear status: ${o.description}`);
@@ -1182,6 +1380,171 @@ function unsureKind(t) {
 
 const QTY_PHASES = ['q_progress', 'q_clarify', 'q_conflict', 'q_over', 'q_high'];
 const DATE_PHASES = ['q_equip_eta', 'q_mp_eta', 'q_recovery', 'is_eta', 'wi_target_new', 'oi_new', 'ms_revised', 'ms_confirm', 'wi_impact_amt'];
+
+/**
+ * An expected date that has already passed ("20 Sep" on 7 Dec) is not taken: the engineer cannot close a
+ * question with a date that is over. Up to a week back it is likely a slip: the new date is asked, nothing more.
+ * More than a week back: "Do you mean 20 Sep 2027 (next year)?" and, for a date that far, the reason is asked
+ * (taken from the same reply when it is there). Once there is a date from today on, the question it answered
+ * goes on as if that date had been said.
+ * Returns { next } (what the step handler returns) when it took the turn, else null.
+ */
+/**
+ * "no, it's 678" right after a figure was taken: the engineer corrects that figure, it is not the answer to
+ * the question now asked (for example tomorrow's production). Only a short reply that is a number and
+ * correction words ("no", "sorry", "actually", "galat", "it's", "not 674", "I mean"); anything more
+ * ("no labour, only 2 came") is an answer. The figure is taken again from where it was before, the earlier
+ * line of the summary is replaced, and the questions go on from the corrected figure.
+ * Returns { next } when it took the turn, else null.
+ */
+// "no …" / "nahi …" at the start: a correction only when nothing but the figure follows ("no its 678")
+const CORR_START = /^\s*(no+|nahi|nahin|nai|nope|wait|oops|arre)\b/i;
+// clearly a correction of what was said before ("sorry i want to say 678", "galti se 0 likha, 678 hai")
+const CORR_STRONG = /\b(sorry|actually|galat|galti|wrong|mistake|mistakenly|by mistake|correction|correct (one|figure|total|number|answer|value) is|i mean|i meant|meant|matlab|want(ed)? to (say|tell|write|type)|wanted to|should (be|have been)|it was|previous (answer|figure|one)|pehle wala|last answer|bolna (chahta|chahti|tha)|kehna (chahta|chahti|tha)|not\s+\d+)\b/i;
+const CORR_FILLER = /\b(no+|nahi|nahin|nai|nope|sorry|actually|galat|galti|wrong|mistake|mistakenly|by|wait|oops|arre|correction|correct|corrected|sahi|it'?s|it|is|was|were|tha|thi|hai|he|h|the|a|figure|number|value|answer|total|today|aaj|so far|ab tak|i|mean|meant|matlab|mera|my|not|bola|likha|bolna|kehna|chahta|chahti|want|wanted|to|say|said|tell|told|write|wrote|written|type|typed|should|be|have|been|previous|earlier|last|pehle|wala|wali|se|ko|kar|do|karo|please|pls|ji|sir|one|of|that|this|for|in|actual|actually|completed|done|hua|hue|ho|gaya|gaye)\b/gi;
+// a reply about tomorrow (the question now asked) is that answer, not a correction
+const TOMORROW_WORDS = /\b(tomorrow|kal|next day|agle din|tmrw|tmr)\b/i;
+/** The figure a reply corrects to, when it is a correction of the figure taken before ({ value, kind }), else null. */
+function correctionFigure(c, t, lq) {
+  if (!lq || !/\d/.test(t)) return null;
+  const strong = CORR_STRONG.test(t);
+  if (!strong && !CORR_START.test(t)) return null;
+  if (TOMORROW_WORDS.test(t)) return null;
+  if (X.extractDate(t, new Date(c.now))?.relative === false && !/^\D*\d+\D*$/.test(t)) return null; // "no, 12 Dec": a date, not a figure
+  const w = byId(c.workItems, lq.wId);
+  if (!w || !isQty(w)) return null;
+  // a reason, a material or a blocker in the reply: it answers the question asked ("no labour, only 2 came")
+  if (X.classifyReason(t).length || X.findMaterials(t).length || X.explainsNoWork(t)) return null;
+  const unit = unitOf(w);
+  const rest = X.normalizeText(t).replace(/\d[\d,.]*/g, ' ').replace(CORR_FILLER, ' ')
+    .replace(/\b(cum|m3|sqm|m2|mt|tonnes?|tons?|piles?|rmt|kgs?|bags?|nos|numbers?)\b/gi, ' ')
+    .replace(/[^a-zऀ-ॿ]+/g, ' ').trim();
+  const left = rest ? rest.split(/\s+/).length : 0;
+  if (left > (strong ? 2 : 0)) return null;
+  const nums = (t.match(/\d[\d,]*(\.\d+)?/g) || []).map((x) => Number(x.replace(/,/g, '')));
+  // "678 not 674": the figure before "not"; otherwise the last one ("I said 0 by mistake, it is 678")
+  const notM = t.match(/(\d[\d,]*(?:\.\d+)?)\s*,?\s*(?:not|nahi)\s+\d/i);
+  const value = notM ? Number(notM[1].replace(/,/g, '')) : nums[nums.length - 1];
+  if (!Number.isFinite(value) || value === lq.value) return null;
+  const kind = /\b(today|aaj)\b/i.test(t) ? 'daily' : /\b(total|so far|ab tak)\b/i.test(t) ? 'cumulative' : lq.kind;
+  return { value, kind, w, unit };
+}
+
+/** The open figure that "no, it's …" can still correct in this state (see replyOnce). */
+function lastQtyOf(s) {
+  return s && s.lastQty && (s.lastQty.idx === s.idx || !s.lastQty.turns) ? s.lastQty : null;
+}
+
+/** Will this reply be taken as a correction of the figure just given? (the AI layer leaves such a reply to the engine) */
+function isCorrection(state, c, text) {
+  try { return Boolean(correctionFigure(c, String(text || ''), lastQtyOf(state))); } catch { return false; }
+}
+
+function correctionTurn(s, c, t, out, lq) {
+  const f = correctionFigure(c, t, lq);
+  if (!f) return null;
+  const { value, kind, w, unit } = f;
+
+  // back to how it was before the figure was taken, then take the corrected one
+  const here = { idx: s.idx, cur: s.cur, ctx: s.ctx, phase: s.phase, question: s.lastQuestion };
+  const sameItem = here.idx === lq.idx;
+  s.summary.splice(lq.summaryAt);
+  s.cur = lq.cur;
+  s.ctx = clone(lq.ctx);
+  rec(out, s, { category: 'progress', activity: w.activity, field: 'quantity_correction', value, previousValue: lq.value, unit, kind: 'note', confirmation: 'verify', flags: ['correction'] },
+    null);
+  const before = { ...w, completedQuantity: lq.prev, lastDailyQuantity: lq.lastDaily, lastUpdateAt: lq.lastUpdateAt };
+  const next = applyQuantity(before, s, c, out, value, kind);
+  const said = `Corrected — ${n(value)} ${unit}${kind === 'daily' ? ' today' : ' in total'} (earlier noted ${n(lq.value)}).`;
+  if (sameItem) return { next: next ? { ...next, prefix: [said, next.prefix].filter(Boolean).join(' ') } : null, said };
+  // the activity was already done with: its figure is corrected, and the question now open is asked again
+  s.idx = here.idx; s.cur = here.cur; s.ctx = here.ctx;
+  return { next: { phase: here.phase, text: here.question, prefix: said } };
+}
+
+const PAST_GRACE_DAYS = 7;
+const keyDate = (k) => new Date(`${k}T12:00:00Z`);
+const fmtY = (k) => keyDate(k).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+const fmtK = (k) => keyDate(k).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+const NEXT_YEAR_RE = /\b(next year|agle saal|agle sal|agla saal|next yr|coming year)\b/i;
+/** Words left once yes/no, the date and filler are taken out: enough of them is a reason. */
+function reasonIn(t) {
+  const rest = X.normalizeText(t)
+    .replace(/\b\d{1,4}([\/.-]\d{1,4}){0,2}\b/g, ' ')
+    .replace(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b/g, ' ')
+    .replace(/\b(yes|yeah|haan|han|ha|ji|ok|okay|correct|right|sahi|theek|thik|no|nahi|next year|agle saal|agle sal|year|saal|the|i|mean|it|is|will|be|by|on|of|ka|ki|ke|hai|h|tak|so|because|kyunki|reason|wajah)\b/g, ' ')
+    .replace(/[^a-z\u0900-\u097f]+/g, ' ').trim();
+  return rest.split(/\s+/).filter((x) => x.length > 1).length >= 3;
+}
+function pastDateTurn(s, c, t, out, item) {
+  const now = new Date(c.now);
+  const today = P.dayKey(now);
+  const w = item.type === 'workItem' ? byId(c.workItems, item.ref) : null;
+  const what = w ? (w._label || w.activity) : 'Date';
+  const resume = (text) => { const p = s.past; delete s.past; s.phase = p.phase; return { next: HANDLERS[item.type](item, s, c, text, out) }; };
+  const noteReason = (reason, use) => {
+    rec(out, s, { category: 'delay', activity: w?.activity, field: 'date_reason', value: reason.trim(), kind: 'note', confirmation: 'verify' },
+      `${what}: expected only by ${fmtY(use)} — reason: ${reason.trim()}`);
+    if (s.ctx && !s.ctx.reasonText) s.ctx.reasonText = reason.trim();
+    if (w) {
+      touchPU(s, out, w, { delayReason: reason.trim(), delayCategory: X.classifyReason(reason)[0] || 'other' });
+      out.ops.push({ op: 'updateWorkItem', id: String(w._id), set: { lastDelayReason: reason.trim() } });
+    }
+  };
+  // a date from today on is settled: the reason is asked for a far-off one, then the question goes on
+  const settle = (use, reasonText) => {
+    const p = s.past;
+    if (!p.far || P.daysApart(today, use) <= PAST_GRACE_DAYS) return resume(use);
+    if (reasonText && reasonIn(reasonText)) { noteReason(reasonText, use); return resume(use); }
+    p.use = use;
+    return { next: { phase: 'date_past_reason', text: `Noted, ${fmtY(use)}. What is the reason it will take until then?` } };
+  };
+
+  if (s.phase === 'date_past_reason' && s.past) {
+    noteReason(t, s.past.use);
+    return resume(s.past.use);
+  }
+  if (s.phase === 'date_past' && s.past) {
+    const p = s.past;
+    const d = X.extractDate(t, now);
+    const dk = d && P.dayKey(d.date);
+    const again = (text) => {
+      if (p.tries >= 2) {
+        rec(out, s, { category: 'progress', activity: w?.activity, field: 'date_not_valid', value: t, kind: 'note', confirmation: 'verify', flags: ['gap'] },
+          `${what}: no valid date given (${p.said} had already passed)`);
+        return resume('date not clear');
+      }
+      p.tries += 1;
+      return { next: { phase: 'date_past', text } };
+    };
+    if (dk && dk < today) {
+      if (P.daysApart(dk, today) > PAST_GRACE_DAYS) {
+        const ny = new Date(d.date); ny.setFullYear(ny.getFullYear() + 1);
+        if (P.dayKey(ny) >= today) { p.far = true; p.nextYear = P.dayKey(ny); return again(`${fmtK(dk)} has also passed — today is ${fmtK(today)}. Do you mean ${fmtY(p.nextYear)} (next year)? If not, please tell me a date from today onwards.`); }
+      }
+      return again(`${fmtK(dk)} has also passed — today is ${fmtK(today)}. Please tell me a date from today onwards.`);
+    }
+    if (dk) return settle(dk, t);
+    if (p.nextYear && (X.yesNo(t) === true || NEXT_YEAR_RE.test(t))) return settle(p.nextYear, t);
+    return again('Please tell me the correct expected date, from today onwards.');
+  }
+  if (!DATE_PHASES.includes(s.phase)) return null;
+  const d = X.extractDate(t, now);
+  if (!d) return null;
+  const dk = P.dayKey(d.date);
+  if (dk >= today) return null;
+  const ago = P.daysApart(dk, today);
+  const far = ago > PAST_GRACE_DAYS;
+  const ny = new Date(d.date); ny.setFullYear(ny.getFullYear() + 1);
+  const nextYear = far ? P.dayKey(ny) : null;
+  s.past = { phase: s.phase, said: fmtY(dk), far, nextYear: nextYear && nextYear >= today ? nextYear : null, tries: 0 };
+  rec(out, s, { category: 'note', activity: w?.activity, field: 'past_date_given', value: t, kind: 'note', confirmation: 'verify', flags: ['gap'] },
+    `${what}: a date that had already passed was given (${fmtY(dk)}) — asked again`);
+  const head = `${fmtK(dk)} has already passed — today is ${fmtK(today)}.`;
+  if (!far) return { next: { phase: 'date_past', text: `${head} What is the new expected date?` } };
+  if (!s.past.nextYear) return { next: { phase: 'date_past', text: `${head} Please tell me the correct expected date, and the reason it will take that long.` } };
+  return { next: { phase: 'date_past', text: `${head} Do you mean ${fmtY(s.past.nextYear)} (next year)? If yes, please also tell me the reason it will take that long; if not, tell me the correct date.` } };
+}
 
 /**
  * Handles an unsure answer for the current question. Returns { result, prefix } where result is
@@ -1612,6 +1975,11 @@ function replyOnce(state, c, answer, { hints } = {}) {
   if (s.mode === 'done') throw new Error('Conversation already completed');
 
   const unsure = unsureKind(t);
+  // the figure taken for an activity: "no, it's …" corrects it while that activity is talked about, and on
+  // the turn right after it is left
+  const lastQty = lastQtyOf(s);
+  if (s.lastQty) s.lastQty.turns = (s.lastQty.turns || 0) + 1;
+  if (s.lastQty && s.lastQty.idx !== s.idx && s.lastQty.turns > 1) delete s.lastQty;
   if (s.mode === 'confirm' && unsure) {
     const first = (c.engineer?.name || '').split(' ')[0];
     if (!s.unsureConfirm && unsure !== 'skip') {
@@ -1650,9 +2018,30 @@ function replyOnce(state, c, answer, { hints } = {}) {
   const phaseBefore = s.phase;
   let next;
   let prefix = null;
-  const u = unsure ? handleUnsure(s, c, t, out, unsure) : null;
-  if (u && u.result !== undefined) next = u.result;
+  const u = unsure && !/^date_past/.test(s.phase) ? handleUnsure(s, c, t, out, unsure) : null;
+  // "by when?" answered with what it depends on ("when we get the area, piling first, then PCC"): the date
+  // cannot be fixed yet — the engineer's words are noted, and the date is not asked for again
+  const held = !u && s.ctx && DATE_PHASES.includes(s.phase) && !X.extractDate(t, new Date(c.now)) && X.givesDependency(t);
+  if (held) {
+    const hw = item.type === 'workItem' ? byId(c.workItems, item.ref) : null;
+    s.retries = Math.max(s.retries, 1);
+    s.ctx.heldBy = t;
+    rec(out, s, { category: 'delay', activity: hw?.activity, field: 'date_dependency', value: t, kind: 'forecast', confirmation: 'verify', flags: ['gap'] },
+      `${hw ? hw._label || hw.activity : 'Date'}: date not fixed yet — depends on: ${t}`);
+    if (hw && !s.ctx.reasonText) {
+      s.ctx.reasonText = t;
+      touchPU(s, out, hw, { delayReason: t, delayCategory: X.classifyReason(t)[0] || 'other' });
+      out.ops.push({ op: 'updateWorkItem', id: String(hw._id), set: { lastDelayReason: t } });
+    }
+    prefix = "Understood — the date can't be fixed yet; I have noted what it depends on.";
+  }
+  const corr = !u && !held ? correctionTurn(s, c, t, out, lastQty) : null;
+  const past = !corr && !u && !held ? pastDateTurn(s, c, t, out, item) : null;
+  if (corr) { next = corr.next; if (!next) prefix = corr.said; }
+  else if (past) next = past.next;
+  else if (u && u.result !== undefined) next = u.result;
   else next = HANDLERS[item.type](item, s, c, t, out);
+  if (held) delete s.ctx.heldBy;
   if (u) prefix = u.prefix || null;
   // a one-line recap of what was just connected ("Understood — so you need 9 more workers …")
   const recap = s.recapNext || null;
@@ -1689,11 +2078,11 @@ function expectation(state, c) {
   }
   if (phase === 'q_tomorrow') return { ...base, type: 'quantity', unit: w && unitOf(w) };
   if (['wi_progress', 'wi_conflict'].includes(phase)) return { ...base, type: 'percent' };
-  if (['q_reason', 'wi_reason', 'ck_ask', 'ck_detail', 'slip_why'].includes(phase)) return { ...base, type: 'reason' };
+  if (['q_reason', 'wi_reason', 'ck_ask', 'ck_detail', 'slip_why', 'date_past_reason'].includes(phase)) return { ...base, type: 'reason' };
   if (['q_mp_count'].includes(phase)) return { ...base, type: 'count' };
   if (['q_equip_eta', 'q_mp_eta', 'q_recovery', 'is_eta', 'wi_target_new', 'oi_new', 'ms_revised', 'ms_confirm', 'wi_impact_amt'].includes(phase)) return { ...base, type: 'date' };
   if (['q_equip_status', 'oi_check', 'wi_target_check', 'ms_check', 'wi_impact', 'confirm', 'confirm2'].includes(phase)) return { ...base, type: 'yes_no' };
   return { ...base, type: 'text' }; // includes 'open_update' (engineer's own words)
 }
 
-module.exports = { start, reply, buildAgenda, previewQuestions, expectation, fmt };
+module.exports = { start, reply, buildAgenda, previewQuestions, expectation, fmt, restingUntilDate, isCorrection };

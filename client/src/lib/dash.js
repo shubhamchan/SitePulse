@@ -1,9 +1,13 @@
-/* Shared helpers for the dashboards: colours, number formats, "Not reported". */
+/* Shared helpers for the dashboards: colours, number formats, and the quiet "—" for a figure not reported. */
 export const COLORS = {
   planned: '#5B7FA6', plannedLight: '#A9B8C9', achieved: '#2E9E5B', expected: '#E8862A', behind: '#D64545', watch: '#C99400',
   grid: '#E3E7EC', ink: '#1F2A37', muted: '#6B7785', phase: ['#5B7FA6', '#3E6A8F', '#7F98B4', '#9FB2C8'],
+  // work by shift (checked for colour-blind separation and 3:1 contrast on white)
+  dayShift: '#C27408', nightShift: '#3B4BA8', office: '#A9B8C9',
 };
-export const NR = 'Not reported';
+// a figure not reported is shown as a quiet dash (never 0); NR_TITLE explains it on hover
+export const NR = '—';
+export const NR_TITLE = 'Not reported';
 export const STATUS = { on_track: ['On track', 'success'], watch: ['Watch', 'warning'], behind: ['Behind', 'danger'], completed: ['Completed', 'success'], not_started: ['Not started', 'neutral'] };
 export const RAG_TONE = { green: 'success', amber: 'warning', red: 'danger' };
 

@@ -50,7 +50,7 @@ export function DashFilters({ meta, value, onChange, single = false, range = tru
   );
 }
 
-export default function DashboardShell({ kind, title, subtitle, data, loading, error, reload, filters, query, children, exportUrl }) {
+export default function DashboardShell({ kind, title, subtitle, data, loading, error, reload, filters, query, children, exportUrl, noPpt = false }) {
   const { isAdmin } = useAuth();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
@@ -76,7 +76,7 @@ export default function DashboardShell({ kind, title, subtitle, data, loading, e
           <>
             <button className="btn btn-ghost no-print" onClick={() => reload()} title="Refresh"><FiRefreshCw /> Refresh</button>
             {isAdmin && <button className="btn btn-ghost no-print" onClick={exportPdf} disabled={!data}><FiPrinter /> Export to PDF</button>}
-            {isAdmin && <button className="btn btn-primary no-print" onClick={exportPpt} disabled={!data || busy}><FiDownload /> {busy ? 'Preparing…' : 'Export to PPT'}</button>}
+            {isAdmin && !noPpt && <button className="btn btn-primary no-print" onClick={exportPpt} disabled={!data || busy}><FiDownload /> {busy ? 'Preparing…' : 'Export to PPT'}</button>}
           </>
         )}
       />

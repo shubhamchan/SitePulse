@@ -73,7 +73,11 @@ function nextRun(project, now = new Date()) {
 
 function startScheduler() {
   if (process.env.SCHEDULER_ENABLED === 'false') return null;
-  const run = () => tick().catch((e) => log.error('scheduler.tick_failed', { error: e.message }));
+  const run = () => tick()
+    .then(() => (dbStatus().connected ? require('./productivity').tick() : null)) // follow-ups after the labour report
+    .catch((e) => log.error('scheduler.tick_failed', { error: e.message }));
+  // labour given while the server was off: its productivity follow-up is planned once, at start
+  setTimeout(() => { if (dbStatus().connected) require('./productivity').catchUp().catch((e) => log.error('productivity.catch_up_failed', { error: e.message })); }, 12000);
   setTimeout(run, 15000);
   return setInterval(run, 30000);
 }

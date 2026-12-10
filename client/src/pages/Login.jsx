@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FiEye, FiEyeOff, FiCheck, FiAlertTriangle, FiCheckCircle, FiRefreshCw } from 'react-icons/fi';
+import { FiEye, FiEyeOff, FiCheck, FiAlertTriangle, FiCheckCircle, FiRefreshCw, FiArrowLeft, FiInfo } from 'react-icons/fi';
 import { useAuth } from '../lib/auth.jsx';
 import { api, checkServer } from '../lib/api.js';
 import { ErrorBanner, Segmented } from '../components/ui.jsx';
@@ -50,6 +50,8 @@ export default function Login() {
   const [busy, setBusy] = useState(false);
   const [signin, setSignin] = useState({ email: '', password: '' });
   const [reg, setReg] = useState({ name: '', email: '', phone: '', password: '', confirm: '' });
+  // forgot password: ask the admin for a code, then the code + a new password
+  const [forgot, setForgot] = useState({ step: 'ask', email: '', code: '', password: '', confirm: '', message: '' });
 
   const recheck = async () => {
     const s = await checkServer();
@@ -67,6 +69,29 @@ export default function Login() {
   const firstAdmin = setup && !setup.hasAdmin;
   const setS = (k) => (e) => { const v = e.target.value; setSignin((x) => ({ ...x, [k]: v })); };
   const setR = (k) => (e) => { const v = e.target.value; setReg((x) => ({ ...x, [k]: v })); };
+  const setF = (k) => (e) => { const v = e.target.value; setForgot((x) => ({ ...x, [k]: v })); };
+  const openForgot = () => { setForgot({ step: 'ask', email: signin.email, code: '', password: '', confirm: '', message: '' }); switchMode('forgot'); };
+
+  const askCode = async (e) => {
+    e.preventDefault();
+    setBusy(true); setError(null);
+    try {
+      const r = await api.post('/auth/forgot', { email: forgot.email });
+      setForgot((x) => ({ ...x, step: 'code', message: r.message }));
+    } catch (err) { setError(err); } finally { setBusy(false); }
+  };
+  const doReset = async (e) => {
+    e.preventDefault();
+    setError(null);
+    if (forgot.password !== forgot.confirm) { setError(new Error('Passwords do not match')); return; }
+    setBusy(true);
+    try {
+      const r = await api.post('/auth/reset', { email: forgot.email, code: forgot.code, newPassword: forgot.password });
+      setSignin({ email: forgot.email.trim().toLowerCase(), password: '' });
+      setNotice({ type: 'success', text: r.message });
+      setMode('signin');
+    } catch (err) { setError(err); } finally { setBusy(false); }
+  };
   const switchMode = (m) => { setMode(m); setError(null); setNotice(null); };
 
   const doSignin = async (e) => {
@@ -108,7 +133,7 @@ export default function Login() {
       <section className="login-form-wrap">
         <div className="login-form">
           <ServerStatus status={status} onRecheck={recheck} />
-          {(!setup || setup.allowSignup) && (
+          {mode !== 'forgot' && (!setup || setup.allowSignup) && (
             <Segmented value={mode} onChange={switchMode} options={[{ value: 'signin', label: 'Sign in' }, { value: 'register', label: 'Create account' }]} />
           )}
 
@@ -128,9 +153,63 @@ export default function Login() {
                 <span className="field-label">Password</span>
                 <PasswordInput value={signin.password} onChange={setS('password')} autoComplete="current-password" />
               </label>
+              <div className="login-forgot"><button type="button" className="link" onClick={openForgot}>Forgot password?</button></div>
               <button className="btn btn-primary btn-block btn-lg" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
               {(!setup || setup.allowSignup) && <p className="switch-line">New to Site? <button type="button" className="link" onClick={() => switchMode('register')}>Create an account</button></p>}
             </form>
+          ) : mode === 'forgot' ? (
+            forgot.step === 'ask' ? (
+              <form onSubmit={askCode} className="login-form-inner">
+                <div>
+                  <h2>Forgot your password?</h2>
+                  <p className="muted">Enter the email you sign in with. Your admin is asked for a one-time reset code; with it you choose a new password here.</p>
+                </div>
+                <ErrorBanner error={error} />
+                <label className="field">
+                  <span className="field-label">Email</span>
+                  <input type="email" autoComplete="username" required value={forgot.email} onChange={setF('email')} placeholder="you@company.com" />
+                </label>
+                <button className="btn btn-primary btn-block btn-lg" disabled={busy}>{busy ? 'Sending…' : 'Ask for a reset code'}</button>
+                <p className="switch-line">
+                  <button type="button" className="link" onClick={() => setForgot((x) => ({ ...x, step: 'code', message: '' }))}>I already have a code</button>
+                  {' · '}
+                  <button type="button" className="link" onClick={() => switchMode('signin')}><FiArrowLeft /> Back to sign in</button>
+                </p>
+              </form>
+            ) : (
+              <form onSubmit={doReset} className="login-form-inner">
+                <div>
+                  <h2>Set a new password</h2>
+                  <p className="muted">Enter the 6-digit code your admin gave you and choose a new password. The code works once, for 30 minutes.</p>
+                </div>
+                {forgot.message && <div className="alert alert-info"><FiInfo /><span>{forgot.message}</span></div>}
+                <ErrorBanner error={error} />
+                <label className="field">
+                  <span className="field-label">Email</span>
+                  <input type="email" autoComplete="username" required value={forgot.email} onChange={setF('email')} placeholder="you@company.com" />
+                </label>
+                <label className="field">
+                  <span className="field-label">Reset code</span>
+                  <input inputMode="numeric" autoComplete="one-time-code" required pattern="\d{6}" maxLength={6} value={forgot.code} onChange={(e) => setForgot((x) => ({ ...x, code: e.target.value.replace(/\D/g, '').slice(0, 6) }))} placeholder="6 digits" />
+                </label>
+                <div className="form-grid">
+                  <label className="field">
+                    <span className="field-label">New password</span>
+                    <PasswordInput value={forgot.password} onChange={setF('password')} autoComplete="new-password" placeholder="Min. 8 characters" />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">Confirm password</span>
+                    <PasswordInput value={forgot.confirm} onChange={setF('confirm')} autoComplete="new-password" />
+                  </label>
+                </div>
+                <button className="btn btn-primary btn-block btn-lg" disabled={busy}>{busy ? 'Saving…' : 'Set new password'}</button>
+                <p className="switch-line">
+                  <button type="button" className="link" onClick={() => setForgot((x) => ({ ...x, step: 'ask' }))}>Ask for a new code</button>
+                  {' · '}
+                  <button type="button" className="link" onClick={() => switchMode('signin')}><FiArrowLeft /> Back to sign in</button>
+                </p>
+              </form>
+            )
           ) : (
             <form onSubmit={doRegister} className="login-form-inner">
               <div>

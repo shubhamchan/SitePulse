@@ -41,6 +41,16 @@ function answersQuestion(text, expected) {
   return t.split(/\s+/).length >= 1;
 }
 
+/** Does the reply say something about the site or the question (a figure, a date, a cause, a word of the question)? */
+const STOP = new Set(['what', 'when', 'which', 'will', 'would', 'have', 'been', 'that', 'this', 'there', 'your', 'with', 'from', 'about', 'many', 'much', 'expect', 'expected', 'current', 'status', 'today', 'tomorrow', 'please', 'reply', 'example']);
+function aboutSite(text, question) {
+  const t = String(text || '');
+  if (/\d/.test(t) || X.classifyReason(t).length || X.findMaterials(t).length || X.explainsNoWork(t) || X.givesDependency(t)) return true;
+  if (/\b(work|kaam|site|floor|slab|pcc|rcc|piling|piles?|excavation|shuttering|steel|concrete|brick|block|plaster|area|building|tower|basement|labou?r|worker|mistri|contractor|drawing|client|engineer|progress|complete|pending|start|finish)\w*/i.test(t)) return true;
+  const qWords = new Set(X.normalizeText(question).split(/[^a-z0-9]+/).filter((w) => w.length > 3 && !STOP.has(w)));
+  return X.normalizeText(t).split(/[^a-z0-9]+/).some((w) => qWords.has(w));
+}
+
 /** Is the AI's reading worth the wait for this reply? */
 function needsAI({ text, via, language, expected }) {
   if (via === 'voice') return true;
@@ -79,7 +89,10 @@ async function understand(o) {
       const m = spoken.normalize(ai.meaning, { via: 'app' }).text;
       // the AI's clear English is used when it keeps what the rules found (no figure lost)
       const lost = (text.match(/\d+(?:\.\d+)?/g) || []).some((x) => !m.includes(x));
-      if (!lost) { text = m; source = 'ai'; fixes.push(...(ai.fixes || [])); }
+      // a hold-up in the engineer's own words stays in their words: the AI may not swap in another cause
+      // ("I don't have vacant of this" must never become "no labour available")
+      const ownReason = !/\d/.test(text) && (X.explainsNoWork(text) || X.givesDependency(text));
+      if (!lost && !ownReason) { text = m; source = 'ai'; fixes.push(...(ai.fixes || [])); }
     }
   }
 
@@ -110,8 +123,14 @@ async function understand(o) {
   if (doubt) {
     return { action: 'clarify', code: 'misheard_number', source: 'rule', fixes, text, expected, clarify: `Sorry, I may have misheard the number — I heard "${doubt}". ${question ? `${question.replace(/^Sorry[^.?]*[.?]\s*/i, '')} ` : ''}Please say the number again, or type it.`.replace(/\s+/g, ' ').trim() };
   }
-  if (ai && ai.kind === 'unclear') return { action: 'clarify', code: 'unclear', source: 'ai', fixes, text, expected, clarify: ai.clarify || null };
-  if (ai && ai.kind === 'unrelated') {
+  // "no area vacant, how can we do PCC?" to "how much?": the answer is "none, and why" — never asked again
+  const cannotBeDone = RELATED_TYPES.includes(expected) && (X.explainsNoWork(text) || X.explainsNoWork(answer)
+    || (expected === 'date' && (X.givesDependency(text) || X.givesDependency(answer))));
+  // the AI's doubt alone never sends a real answer back (the engineer may say it in his own way): only filler or
+  // gibberish is "unclear", and only talk with nothing about the site or the question is "unrelated"
+  const real = check.realAnswer(answer);
+  if (ai && ai.kind === 'unclear' && !cannotBeDone && !real) return { action: 'clarify', code: 'unclear', source: 'ai', fixes, text, expected, clarify: ai.clarify || null };
+  if (ai && ai.kind === 'unrelated' && !cannotBeDone && !(real && aboutSite(text, question))) {
     return { action: 'clarify', code: 'unrelated', source: 'ai', fixes, text, expected, clarify: `I understand. ${question ? `Coming back to my question — ${question.replace(/^Sorry[^.?]*[.?]\s*/i, '')}` : ''}`.trim() };
   }
 

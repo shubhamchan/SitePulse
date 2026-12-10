@@ -36,6 +36,12 @@ router.post('/llm-test', wrap(async (req, res) => {
   res.json(await require('../services/llm').testConnection());
 }));
 
+// Settings → "Check phone call setup" (admin): every requirement of a real Twilio call, with what to fix. No call is placed.
+router.post('/voice-check', wrap(async (req, res) => {
+  const engineers = await User.find({ role: 'engineer', deletedAt: null, active: { $ne: false } }).select('name phone').lean();
+  res.json({ checks: await require('../services/twilioVoice').checkSetup({ engineers }) });
+}));
+
 // Status of every external service (no secrets returned)
 router.get('/integrations', (req, res) => {
   const voice = require('../services/twilioVoice').cfg();

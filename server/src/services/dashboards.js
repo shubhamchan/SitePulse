@@ -201,16 +201,13 @@ async function recordsFor(buildings, to) {
 }
 const dailyOnly = (recs) => recs.filter((r) => !r._synthetic);
 
-/** As-of date: the `to` filter if given, else the latest daily record or activity update (never after today). */
-async function resolveDates(buildings, q = {}) {
+/**
+ * As-of date: the `to` filter if given, else today — the dashboards are live: planned figures, days elapsed
+ * and days left move on every day, and the achieved figures are the latest reported.
+ */
+async function resolveDates(_buildings, q = {}) {
   const today = P.dayKey();
-  let to = q.to && /^\d{4}-\d{2}-\d{2}$/.test(q.to) ? q.to : null;
-  if (!to) {
-    const ids = realIds(buildings);
-    const last = ids.length ? await M.DailyRecord.findOne({ building: { $in: ids }, date: { $lte: today } }).sort({ date: -1 }).lean() : null;
-    const lastAct = buildings.map((b) => b.lastActivityUpdate).filter((d) => d && d <= today).sort().pop();
-    to = [last?.date, lastAct].filter(Boolean).sort().pop() || today;
-  }
+  const to = q.to && /^\d{4}-\d{2}-\d{2}$/.test(q.to) ? q.to : today;
   const from = q.from && /^\d{4}-\d{2}-\d{2}$/.test(q.from) && q.from <= to ? q.from : F.addDays(to, -29);
   return { today, asOf: to, from, to };
 }
@@ -371,28 +368,155 @@ function csrRows(b, recs, from, to) {
 const fmt = (v) => (v == null ? 'Not reported' : Number(v).toLocaleString('en-IN', { maximumFractionDigits: 1 }));
 
 /* ---------------- program Gantt ---------------- */
+const laterOf = (a, z) => (!a ? z : !z ? a : a > z ? a : z);
+/** The day the piles reached their total (null when the records do not show it). */
+function pilesDoneOn(b, recs, total) {
+  const dates = [...new Set(recs.filter((r) => r.piles_today != null || r.piles_cumulative != null).map((r) => r.date))].sort();
+  return dates.find((d) => (F.achievedTillDate(b, recs, 'piles', d) || 0) >= total) || null;
+}
+
+/**
+ * Baseline vs expected, phase by phase (each phase follows the one before it):
+ *  - finished: its actual finish — the admin's "finished on" date, all piles / all slabs done, or a later phase
+ *    finished (then this one finished by then)
+ *  - measured: piling at today's strike rate, structure from the slab cycle
+ *  - a phase follows the one before it: it moves by that phase's delay
+ *  - an unfinished phase can never be expected to finish in the past: once its baseline finish has passed it
+ *    finishes today at the earliest, so its delay grows by one day every day until it is finished
+ * delayDays = expected finish − baseline finish (0 when on plan or early).
+ */
 function gantt(b, recs, asOf) {
   const program = F.programOf(b);
   if (!program.length) return [];
-  const piles = F.metricSummary(b, recs, 'piles', asOf);
-  const cycles = F.slabCycles(b, recs);
+  const upTo = recs.filter((r) => r.date <= asOf);
+  const piles = F.metricSummary(b, upTo, 'piles', asOf);
+  const cycles = F.slabCycles(b, upTo).filter((c) => c.completed <= asOf);
   const avgC = F.averageCycle(cycles);
-  const shift = (key, days) => (key ? F.addDays(key, days) : key);
-  const out = program.map((p) => ({ ...p, expectedStart: p.start, expectedFinish: p.finish }));
-  // phase 1: piling expected finish
-  if (piles.total && piles.balance > 0 && piles.expectedFinish) out[0].expectedFinish = piles.expectedFinish > out[0].finish ? piles.expectedFinish : out[0].finish;
-  const d1 = Math.max(0, F.daysBetween(out[0].finish, out[0].expectedFinish));
-  // phase 2: structure, from the slab cycle once slabs have started, else shifted by the piling delay
-  if (cycles.length && b.totals?.slabs) {
-    const exp = F.expectedStructureCompletion(cycles, b.totals.slabs, avgC);
-    out[1].expectedFinish = exp && exp > out[1].finish ? exp : out[1].finish;
-  } else if (d1) {
-    out[1].expectedStart = shift(out[1].start, d1);
-    out[1].expectedFinish = shift(out[1].finish, d1);
+  const slabs = Number(b.totals?.slabs) || 0;
+  const shift = (key, days) => (key && days ? F.addDays(key, days) : key);
+  // finished phases and their actual finish
+  const done = program.map((p) => (p.finishedOn && p.finishedOn <= asOf ? p.finishedOn : null));
+  if (!done[0] && piles.total && piles.balance === 0) done[0] = pilesDoneOn(b, upTo, piles.total) || program[0].finish;
+  if (!done[1] && slabs && cycles.length >= slabs) done[1] = cycles[slabs - 1].completed;
+  for (let i = done.length - 2; i >= 0; i -= 1) if (!done[i] && done[i + 1]) done[i] = program[i].finish < done[i + 1] ? program[i].finish : done[i + 1];
+
+  const out = [];
+  let carry = 0; // days the phase before is late: this one starts and finishes that much later
+  program.forEach((p, i) => {
+    let expectedStart = shift(p.start, carry);
+    let expectedFinish = shift(p.finish, carry);
+    let basis = carry ? 'after_previous' : 'plan';
+    if (i === 0 && piles.total && piles.balance > 0 && piles.expectedFinish) { expectedFinish = laterOf(piles.expectedFinish, expectedFinish); basis = 'piling_rate'; }
+    if (i === 1 && slabs && cycles.length && cycles.length < slabs) {
+      const exp = F.expectedStructureCompletion(cycles, slabs, avgC);
+      if (exp) { expectedStart = p.start; expectedFinish = laterOf(exp, p.finish); basis = 'slab_cycle'; }
+    }
+    if (done[i]) { expectedFinish = done[i]; basis = 'finished'; if (expectedStart > done[i]) expectedStart = p.start; }
+    else if (expectedFinish < asOf && p.finish < asOf) { expectedFinish = asOf; basis = 'open'; } // past its baseline and not finished
+    const delayDays = Math.max(0, F.daysBetween(p.finish, expectedFinish));
+    out.push({ ...p, expectedStart, expectedFinish, delayDays, basis, finished: Boolean(done[i]), finishedOn: done[i] || null });
+    carry = delayDays;
+  });
+  return out;
+}
+
+/**
+ * How late the building is, day by day: on each day the program worked out with what was known that day.
+ * handover = days the last phase is expected after its baseline finish; phases = the same for each phase.
+ */
+function delayHistory(b, recs, to, days = 90) {
+  const program = F.programOf(b);
+  if (!program.length) return null;
+  const from = laterOf(F.addDays(to, -(days - 1)), program[0].start);
+  const plannedHandover = program[program.length - 1].finish;
+  // leftPlanned: days left to the planned handover (0 once it has passed) · leftExpected: to the expected handover
+  const out = { dates: [], handover: [], phases: program.map(() => []), leftPlanned: [], leftExpected: [] };
+  for (let d = from; d <= to; d = F.addDays(d, 1)) {
+    const g = gantt(b, recs, d);
+    out.dates.push(d);
+    out.handover.push(g[g.length - 1].delayDays);
+    g.forEach((p, i) => out.phases[i].push(p.delayDays));
+    out.leftPlanned.push(Math.max(0, F.daysBetween(d, plannedHandover)));
+    out.leftExpected.push(Math.max(0, F.daysBetween(d, g[g.length - 1].expectedFinish)));
   }
-  const d2 = Math.max(0, F.daysBetween(out[1].finish, out[1].expectedFinish));
-  for (const i of [2, 3]) { out[i].expectedStart = shift(out[i].start, d2); out[i].expectedFinish = shift(out[i].finish, d2); }
-  return out.map((p) => ({ ...p, delayDays: Math.max(0, F.daysBetween(p.finish, p.expectedFinish)) }));
+  return out;
+}
+
+/** The building's delay in a few figures: planned vs expected handover, days late, and how that changed. */
+function programDelay(g, hist) {
+  if (!g.length) return null;
+  const last = g[g.length - 1];
+  const h = hist?.handover || [];
+  const now = h.length ? h[h.length - 1] : last.delayDays;
+  const back = (n) => (h.length > n ? now - h[h.length - 1 - n] : null);
+  // the phase that makes it late: the first late phase that is not finished
+  const cause = g.find((p) => p.delayDays > 0 && !p.finished) || null;
+  return {
+    plannedHandover: last.finish, expectedHandover: last.expectedFinish, days: last.delayDays, finished: last.finished,
+    change: { day: back(1), week: back(7), month: back(30) },
+    cause: cause && { phase: cause.phase, name: cause.name, basis: cause.basis, days: cause.delayDays },
+  };
+}
+
+/**
+ * Where the building stands today, from its progress (not from the baseline calendar):
+ *  - now: the phase the work is in = the first phase that is not finished (piles, slabs and the admin's
+ *    "finished on" dates decide what is finished), with how far it has got where that can be measured
+ *  - planned: the phase the baseline says it should be in today (null before the start; after the last
+ *    baseline finish the plan says "handed over")
+ *  - the day count: day N of the project, days left to the planned and to the expected handover.
+ *    Days left to the planned handover go down by one every day; days left to the expected handover go
+ *    down only when the work keeps pace (they stay the same while the building loses a day every day).
+ */
+function phaseStatus(b, recs, g, live) {
+  if (!g.length) return null;
+  const upTo = recs.filter((r) => r.date <= live);
+  const firstOf = (metric) => upTo.find((r) => (Number(F.dailyValue(r, metric)) || 0) > 0)?.date || null;
+  const last = g[g.length - 1];
+  const idx = g.findIndex((p) => !p.finished);
+  const start = g[0].start;
+  const plannedHandover = last.finish;
+  const expectedHandover = last.expectedFinish;
+  const planIdx = live < start ? -1 : g.findIndex((p) => live <= p.finish);
+  const planned = planIdx === -1 && live < start ? null : planIdx === -1 ? { phase: null, name: 'Handed over', handover: true } : { phase: g[planIdx].phase, name: g[planIdx].name };
+  const base = {
+    dayOfProject: live < start ? 0 : F.daysBetween(start, live) + 1,
+    plannedDays: F.daysBetween(start, plannedHandover) + 1,
+    plannedHandover, expectedHandover,
+    daysLeftPlanned: F.daysBetween(live, plannedHandover), // below 0 = the planned handover has passed
+    daysLeftExpected: Math.max(0, F.daysBetween(live, expectedHandover)),
+    delayDays: last.delayDays,
+    planned,
+  };
+  if (idx === -1) return { ...base, completed: true, now: { phase: null, name: 'All phases finished', since: last.finishedOn }, behindBy: 0 };
+  const p = g[idx];
+  // how far the phase has got (piling: piles; structure: slabs, else slab area, else concrete)
+  let progress = null;
+  if (p.phase === 1) {
+    const s = F.metricSummary(b, upTo, 'piles', live);
+    if (s.total) progress = { done: s.achieved ?? 0, total: s.total, unit: 'piles' };
+  } else if (p.phase === 2) {
+    const slabs = Number(b.totals?.slabs) || 0;
+    if (slabs) progress = { done: F.slabCycles(b, upTo).filter((c) => c.completed <= live).length, total: slabs, unit: 'slabs' };
+    else for (const m of ['slab', 'concrete']) {
+      const s = F.metricSummary(b, upTo, m, live);
+      if (s.total) { progress = { done: s.achieved ?? 0, total: s.total, unit: D.units[m] }; break; }
+    }
+  }
+  if (progress) progress.pct = F.round(Math.min(100, (progress.done / progress.total) * 100), 1);
+  // the phase runs from the project start (phase 1) or from the day after the phase before it finished
+  const since = idx === 0 ? start : F.addDays(g[idx - 1].finishedOn, 1);
+  const inPhase = since <= live;
+  // work reported in it: its measured progress, or concrete / slabs for the structure
+  const reported = Boolean(progress?.done) || (p.phase === 2 && Boolean(firstOf('slab') || firstOf('concrete')));
+  // later phases already under way (e.g. structure started before the last piles)
+  const alsoUnderWay = g.slice(idx + 1).filter((x) => (x.phase === 2 && (F.slabCycles(b, upTo).length || firstOf('concrete'))) && !x.finished).map((x) => ({ phase: x.phase, name: x.name }));
+  return {
+    ...base, completed: false,
+    now: { phase: p.phase, name: p.name, reported, since: inPhase ? since : null, daysIn: inPhase ? F.daysBetween(since, live) + 1 : 0, plannedDays: F.daysBetween(p.start, p.finish) + 1, progress, baselineFinish: p.finish, expectedFinish: p.expectedFinish, delayDays: p.delayDays, basis: p.basis },
+    alsoUnderWay,
+    behindBy: planned?.handover ? g.length - idx : planned ? Math.max(0, planned.phase - p.phase) : 0, // phases behind the plan
+  };
 }
 
 /* ---------------- overall header ---------------- */
@@ -418,6 +542,8 @@ async function portfolio(user, q = {}) {
   const buildings = visible.filter((b) => !b.auto || b.concreteFrom === 'activities');
   const dates = await resolveDates(buildings, q);
   const { asOf, from, to } = dates;
+  // the program is live: worked out for today (or the date picked), not for the last day someone reported
+  const live = q.to ? asOf : dates.today;
   const recBy = await recordsFor(buildings, to);
   const rows = buildings.map((raw) => {
     const b = masterOf(raw);
@@ -427,7 +553,9 @@ async function portfolio(user, q = {}) {
     const cycles = F.slabCycles(b, recs);
     const avgC = F.averageCycle(cycles);
     const plannedSlabs = F.plannedSlabDates(b);
-    return { b, recs, conc, slab, cycles, avgC, plannedSlabs, csr: csrRows(b, recs, from, to), gantt: gantt(b, recs, asOf) };
+    const g = gantt(b, recs, live);
+    const hist = g.length ? delayHistory(b, recs, live) : null;
+    return { b, recs, conc, slab, cycles, avgC, plannedSlabs, csr: csrRows(b, recs, from, to), gantt: g, delayTrend: hist, delay: programDelay(g, hist), status: phaseStatus(b, recs, g, live) };
   });
   const tot = (key, pick) => {
     const vals = rows.map((r) => pick(r[key].summary)).filter((v) => v != null);
@@ -476,7 +604,10 @@ async function portfolio(user, q = {}) {
       })),
       perSlab: rows.flatMap((r) => r.cycles.map((c) => ({ building: r.b.name, slab: c.slab, completed: c.completed, days: c.days }))),
     },
-    gantt: rows.filter((r) => r.gantt.length).map((r) => ({ building: r.b.name, phases: r.gantt })),
+    gantt: rows.filter((r) => r.gantt.length).map((r) => ({ building: r.b.name, phases: r.gantt, delay: r.delay, trend: r.delayTrend })),
+    programDate: live,
+    // where each building stands today, from its progress
+    status: rows.filter((r) => r.status).map((r) => ({ building: r.b.name, buildingId: r.b._id, ...r.status, change: r.delay?.change || null })),
     sources: await sourcesOf(buildings, recBy),
     manpower: {
       period: { from, to },
@@ -504,7 +635,6 @@ async function buildingProgress(user, buildingId, q = {}) {
   const recs = (await recordsFor([b], asOf)).get(String(b._id)) || [];
   const cal = F.calendar(b);
   const program = F.programOf(b);
-  const phase = F.currentPhase(program, asOf);
   const month = F.monthOf(asOf);
   const monthStart = `${month}-01`;
   const daily = dailyOnly(recs);
@@ -513,6 +643,12 @@ async function buildingProgress(user, buildingId, q = {}) {
   const acts = b.activities || [];
   const wd = acts.length ? (await M.Project.findById(b.project?._id || b.project).select('settings').lean())?.settings?.workingDays : null;
   const activities = acts.length ? R.rollup(acts, { asOf, wd: wd?.length ? wd : undefined, updates: await R.loadUpdates(M, acts.map((a) => a._id)), timeline: true }) : null;
+  // the program is live: worked out for today (or the date picked), not for the last day someone reported
+  const programLive = q.to ? asOf : dates.today;
+  const programNow = gantt(b, recs, programLive);
+  const programTrend = programNow.length ? delayHistory(b, recs, programLive) : null;
+  const status = phaseStatus(b, recs, programNow, programLive);
+  const delay = programDelay(programNow, programTrend);
   const plannedFinish = program.length ? program[program.length - 1].finish : [b.windows?.concrete?.finish, b.auto ? b.activityWindow?.finish : null].filter(Boolean).sort().pop() || null;
 
   const metrics = {};
@@ -580,6 +716,16 @@ async function buildingProgress(user, buildingId, q = {}) {
     byTrade: r.labour && typeof r.labour === 'object' ? r.labour : null,
   }));
 
+  // MEP labour (HVAC, fire fighting, PHE, electrical): the MEP engineers' crews, counted apart from the civil labour
+  const isObj = (x) => x && typeof x === 'object';
+  const mepMonth = recs.filter((r) => r.date >= monthStart && isObj(r.labourMep));
+  const todayMep = latest?.date === asOf && isObj(latest.labourMep) ? latest.labourMep : null;
+  const mepRows = uniq([...mepMonth.flatMap((r) => Object.keys(r.labourMep)), ...Object.keys(todayMep || {})]).map((t) => {
+    const vals = mepMonth.map((r) => r.labourMep[t]).filter((v) => v != null);
+    return { trade: t, tradeLabel: tradeLabel(t), today: todayMep ? todayMep[t] ?? 0 : null, avgMonth: mepMonth.length ? avg(vals.length ? vals : [0]) : null };
+  });
+  const mepTrend = daily.filter((r) => r.date >= trendFrom).map((r) => ({ date: r.date, total: isObj(r.labourMep) ? sum(Object.values(r.labourMep)) : null }));
+
   // plant & machinery (latest report on or before the as-of date)
   const pmRec = [...daily].reverse().find((r) => Array.isArray(r.pm));
   const pmTypes = uniq([...D.pmTypes.filter((t) => !t.extra).map((t) => t.type), ...(b.plannedPM || []).map((x) => x.type), ...((pmRec?.pm || []).map((x) => x.type))]);
@@ -619,15 +765,24 @@ async function buildingProgress(user, buildingId, q = {}) {
     building: { id: b._id, name: b.name, project: raw.project?.name, projectId: raw.project?._id, engineer: raw.engineer?.name || null, startDate: b.startDate || null, plannedFinish, auto: Boolean(b.auto), concreteFrom: b.concreteFrom },
     buildings: list.map((x) => ({ id: x._id, name: x.name, project: x.project?.name, auto: Boolean(x.auto) })),
     header: {
-      date: asOf, phase: phase ? { phase: phase.phase, name: phase.name } : null,
+      // the phase the work is in (from the progress), and the one the baseline says for today
+      date: asOf, phase: status?.now?.phase ? { phase: status.now.phase, name: status.now.name } : null, status: status ? { ...status, change: delay?.change || null } : null,
       overallPct: b.auto && activities ? activities.overall.actualPct : overall(b, recs, asOf), overallBasis: b.auto && activities ? 'activities' : D.overallWeights,
       overallPlannedPct: b.auto && activities ? activities.overall.plannedPct : null,
-      daysElapsed: b.startDate ? Math.max(0, F.daysBetween(b.startDate, asOf) + 1) : null, daysRemaining: plannedFinish ? Math.max(0, F.daysBetween(asOf, plannedFinish)) : null,
-      workingDaysRemaining: plannedFinish ? F.workingDays(F.addDays(asOf, 1), plannedFinish, cal) : null,
-      lastReport: latest?.date || null,
+      daysElapsed: b.startDate ? Math.max(0, F.daysBetween(b.startDate, programLive) + 1) : null, daysRemaining: plannedFinish ? Math.max(0, F.daysBetween(programLive, plannedFinish)) : null,
+      workingDaysRemaining: plannedFinish ? F.workingDays(F.addDays(programLive, 1), plannedFinish, cal) : null,
+      overdueDays: plannedFinish && programLive > plannedFinish ? F.daysBetween(plannedFinish, programLive) : 0,
+      daysToExpected: status ? status.daysLeftExpected : null, expectedFinish: status ? status.expectedHandover : null,
+      lastReport: [...daily].reverse().find((r) => !['admin', 'app'].includes(r.source))?.date || null, // a day with only office figures or a P&M update is not a daily report
     },
     program, metrics, invoice,
-    labour: { rows: labourRows, trend: labourTrend, month, latestDate: todayLabour ? asOf : null },
+    // today: every engineer's own crew added up per trade; todayBy: who gave it (the admin sees the building's total)
+    labour: { rows: labourRows, trend: labourTrend, month, latestDate: todayLabour ? asOf : null, todayBy: todayLabour ? latest.labourBy || [] : [], today: todayLabour ? sum(Object.values(todayLabour)) : null },
+    // shown when MEP engineers gave labour (this month or in the last 60 days); todayBy: [{ name, work, total }]
+    labourMep: {
+      shown: mepRows.length > 0 || mepTrend.some((t) => t.total != null), rows: mepRows, trend: mepTrend, latestDate: todayMep ? asOf : null,
+      today: todayMep ? sum(Object.values(todayMep)) : null, todayBy: todayMep ? latest.labourMepBy || [] : [],
+    },
     pm: { rows: pmRows, date: pmRec?.date || null },
     slabCycle: {
       planned: D.slabCycleDays, average: avgC, variance: F.cycleVariance(avgC), cycles, plannedDates: F.plannedSlabDates(b),
@@ -641,9 +796,28 @@ async function buildingProgress(user, buildingId, q = {}) {
       ...hind.map((h) => ({ id: h._id, description: h.description, raisedOn: h.raisedOn || P.dayKey(h.createdAt), responsible: h.responsible || null, daysOpen: F.daysBetween(h.raisedOn || P.dayKey(h.createdAt), asOf), from: 'Daily report' })),
       ...actIssues.map((h) => ({ id: h._id, description: h.description, raisedOn: P.dayKey(h.createdAt), responsible: h.responsible || null, daysOpen: Math.max(0, F.daysBetween(P.dayKey(h.createdAt), asOf)), from: `Activity update${h.floor ? ` · ${h.floor}` : ''}` })),
     ],
-    gantt: gantt(b, recs, asOf),
+    gantt: programNow,
+    programDelay: delay,
+    delayTrend: programTrend,
+    programDate: programLive,
     sources: await sourcesOf([b], new Map([[String(b._id), recs]]), await safetyItemsFor([b])),
   };
+}
+
+/** Where each building stands today (for the dashboards that do not work out the program themselves). */
+async function buildingStatus(user, q = {}) {
+  const buildings = (await visibleBuildings(user, q)).filter((b) => !b.auto);
+  const live = q.to && /^\d{4}-\d{2}-\d{2}$/.test(q.to) ? q.to : P.dayKey();
+  const recBy = await recordsFor(buildings, live);
+  const rows = buildings.map((raw) => {
+    const b = masterOf(raw);
+    const recs = recBy.get(String(b._id)) || [];
+    const g = gantt(b, recs, live);
+    if (!g.length) return null;
+    const delay = programDelay(g, delayHistory(b, recs, live, 31));
+    return { building: b.name, buildingId: b._id, project: raw.project?.name || null, ...phaseStatus(b, recs, g, live), change: delay?.change || null };
+  }).filter(Boolean);
+  return { date: live, rows };
 }
 
 /** Filter options: projects and buildings the user can see. */
@@ -656,4 +830,4 @@ async function meta(user) {
   return { projects, buildings: buildings.map((b) => ({ id: b._id, name: b.name, project: b.project?._id, projectName: b.project?.name, engineer: b.engineer?.name || null, auto: Boolean(b.auto), concreteFrom: b.concreteFrom })), today: P.dayKey(), defaults: { slabCycleDays: D.slabCycleDays, safetyTargets: D.safetyTargets, colours: D.colours } };
 }
 
-module.exports = { portfolio, buildingProgress, meta, visibleBuildings, LABEL };
+module.exports = { portfolio, buildingProgress, meta, visibleBuildings, recordsFor, masterOf, LABEL, gantt, delayHistory, programDelay, phaseStatus, buildingStatus };

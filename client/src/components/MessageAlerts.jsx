@@ -1,8 +1,10 @@
 /**
- * Message alerts: whenever someone messages you — an engineer or an admin, in the app or on WhatsApp,
- * or an engineer answering in a site conversation — an alert shows who it is, where it came from and
- * what they said. When the Site tab is in the background: a desktop notification, a short sound and
- * the unread count in the tab title. "… is typing" is shown too.
+ * Alerts. Admins are alerted only for what needs them: an issue the engineer says is still not resolved by
+ * its date (until someone replies), and an urgent safety incident. Engineers' chat messages and their
+ * answers in site conversations do not pop up: they are counted on Messages and read there, and the
+ * chatbot and the engineer talk without interrupting the office.
+ * Engineers are alerted when the project office messages them (in the app or on WhatsApp).
+ * When the Site tab is in the background: a desktop notification, a short sound and the count in the tab title.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -55,7 +57,7 @@ export default function MessageAlerts({ user, isAdmin }) {
   const show = useCallback((a) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setAlerts((list) => [...list.filter((x) => x.key !== a.key).slice(-3), { ...a, id }]);
-    setTimeout(() => dismiss(id), 15000);
+    if (!a.sticky) setTimeout(() => dismiss(id), 15000); // an unresolved issue stays until it is opened or closed
     const background = typeof document !== 'undefined' && (document.hidden || !document.hasFocus());
     if (background) {
       unread.current += 1;
@@ -70,9 +72,10 @@ export default function MessageAlerts({ user, isAdmin }) {
     }
   }, [dismiss, navigate]);
 
-  // Messages (app chat or WhatsApp), both directions: engineer → admin and admin → engineer
+  // Messages from the project office to the engineer (app chat or WhatsApp). An engineer's messages to the
+  // office do not pop up for admins: they are counted on Messages.
   useRealtime('chat:message', (m) => {
-    if (String(m.sender?._id) === String(user._id)) return;
+    if (isAdmin || String(m.sender?._id) === String(user._id)) return;
     const to = isAdmin ? `/messages/${m.engineer}` : '/messages';
     if (pathname === to || (!isAdmin && pathname.startsWith('/messages'))) return; // already reading this chat
     show({
@@ -82,16 +85,6 @@ export default function MessageAlerts({ user, isAdmin }) {
     });
   });
 
-  // An engineer answered in a site conversation (admins)
-  useRealtime('conv:message', (m) => {
-    if (!isAdmin || pathname === `/calls/${m.conversationId}`) return;
-    const where = [m.project, m.building, m.floor].filter(Boolean).join(' · ');
-    show({
-      key: `conv:${m.conversationId}`, to: `/calls/${m.conversationId}`, icon: m.via === 'whatsapp' ? 'whatsapp' : m.via === 'voice' ? 'call' : 'conv',
-      name: m.from?.name || 'Site engineer', role: ROLE.engineer,
-      source: `Site conversation${m.scope === 'building' ? ' (daily report)' : ''}${where ? ` · ${where}` : ''} · ${VIA[m.via] || 'Site app'}`, text: m.text || '',
-    });
-  });
 
   // Urgent: a safety incident reported in a site conversation (admins, straight away)
   useRealtime('safety:alert', (m) => {
@@ -104,8 +97,29 @@ export default function MessageAlerts({ user, isAdmin }) {
     });
   });
 
-  // "… is typing a message"
+  // An issue not resolved by its date: the office is asked to reply (the reply goes back to the engineer)
+  useRealtime('issue:alert', (m) => {
+    if (!isAdmin) return;
+    const what = (m.items || []).map((i) => i.description).join('; ');
+    const conv = String(m.conversationId);
+    const issue = (m.items || []).find((i) => i.id)?.id;
+    // the chat with this engineer opens, with the issue picked to reply to
+    const to = m.engineerId ? `/messages/${m.engineerId}${issue ? `?issue=${issue}` : ''}` : m.projectId ? `/projects/${m.projectId}` : `/calls/${conv}`;
+    show({
+      key: `issue:${conv}:${what}`, to, icon: 'safety', sticky: true, issueIds: (m.items || []).map((i) => String(i.id)),
+      name: `Issue not resolved — ${m.engineer || 'Site engineer'}`, role: ROLE.engineer,
+      source: `Escalated by the chatbot${m.project ? ` · ${m.project}` : ''} · reply with the reason or a plan`, text: what,
+    });
+  });
+
+  // someone replied to the issue: its alert closes
+  useRealtime('issue:replied', (r) => {
+    setAlerts((list) => list.filter((x) => !(x.issueIds || []).includes(String(r.id))));
+  });
+
+  // "… is typing a message" (engineers: the office is writing to them)
   useRealtime('chat:typing', (t) => {
+    if (isAdmin) return;
     const to = isAdmin ? `/messages/${t.engineerId}` : '/messages';
     if (String(t.userId) === String(user._id) || pathname === to || (!isAdmin && pathname.startsWith('/messages'))) return;
     setTyping({ name: t.name || 'Someone', to });
@@ -135,7 +149,7 @@ export default function MessageAlerts({ user, isAdmin }) {
             <div className="msg-alert-source">{a.source}</div>
             <div className="msg-alert-text">“{a.text.length > 140 ? `${a.text.slice(0, 137)}…` : a.text}”</div>
             <div className="msg-alert-actions">
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => { navigate(a.to); dismiss(a.id); }}>{a.icon === 'conv' || a.icon === 'call' || a.icon === 'safety' ? 'Open conversation' : 'Reply'}</button>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => { navigate(a.to); dismiss(a.id); }}>{String(a.key || '').startsWith('issue:') ? 'Open and reply' : a.icon === 'conv' || a.icon === 'call' || a.icon === 'safety' ? 'Open conversation' : 'Reply'}</button>
               {perm === 'default' && <button type="button" className="link small" onClick={askPermission}><FiBell className="inline-icon" /> Alert me even when Site is in the background</button>}
             </div>
           </div>

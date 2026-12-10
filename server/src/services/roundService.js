@@ -33,6 +33,9 @@ async function planRound({ project, date = new Date() }) {
   const activeBy = Object.fromEntries(active.map((c) => [String(c.engineer), c]));
   const started = (a) => !a.plannedStart || P.dayKey(a.plannedStart) <= key || a.status === 'in_progress';
 
+  // activities with a completion date given earlier are left out until their check-in day (not asked every day)
+  const promises = await require('./context').promisesFor(acts);
+  const resting = [];
   const groups = {};
   const unassigned = [];
   const upToDate = [];
@@ -41,6 +44,7 @@ async function planRound({ project, date = new Date() }) {
     const summary = { _id: a._id, activity: a.activity, measure: a.measure, unit: a.unit, quantity: a.quantity, completedQuantity: a.completedQuantity, progress: a.progress, dailyTarget: a.dailyTarget, ...P.scheduleStatus(a, key, wd) };
     if (!started(a)) { notStarted.push(summary); continue; }
     if (done.has(String(a._id))) { upToDate.push(summary); continue; }
+    if (require('./questionEngine').restingUntilDate(a, { promises, now: date })) { resting.push({ ...summary, promisedDate: promises[String(a._id)]?.finish?.date || null }); continue; }
     const eid = a.responsibleEngineer && String(a.responsibleEngineer);
     // every engineer is asked about the activities going on (shuttering, reinforcement, concreting, brickwork …);
     // the daily site report then asks manpower, P&M, safety, procurement and issues for the building
@@ -56,7 +60,7 @@ async function planRound({ project, date = new Date() }) {
       activeConversation: activeBy[String(g.engineer._id)] || null,
       reachable: { chat: true, whatsapp: !notifier.unreachableReason(g.engineer), voice: !voice.unreachableReason(g.engineer) },
     })),
-    unassigned, upToDate, notStarted,
+    unassigned, upToDate, notStarted, resting,
     // daily site reports: the building's engineer, plus engineers assigned to some floors with "gives the daily site report"
     buildings: buildings.flatMap((b) => {
       const reporters = [{ engineer: b.engineer, floors: [] }, ...T.reportersOf(proj, b.projectBuilding || b.name).filter((r) => String(r.engineer) !== String(b.engineer || ''))];

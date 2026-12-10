@@ -44,9 +44,73 @@ async function reportFloorsOf(engineerId, building) {
   return T.reportersOf(p, building.projectBuilding || building.name).find((x) => String(x.engineer) === String(engineerId))?.floors || [];
 }
 
+// records that are not an engineer's daily report: figures the office filled in, P&M kept on a home page
+const SIDE_SOURCES = ['admin', 'app'];
 const NUMERIC_SAFETY = ['sts_raised', 'sts_approved', 'obs_raised', 'obs_closed', 'obs_closed_on_time', 'incidents', 'near_misses'];
 const NUMERIC_PROC = ['requests', 'pos_issued', 'deliveries', 'deliveries_on_time'];
 const addUp = (vals) => { const v = vals.filter((x) => x != null && !Number.isNaN(Number(x))); return v.length ? v.reduce((s, x) => s + Number(x), 0) : undefined; };
+
+/* ---------- Labour: civil and MEP ----------
+ * Every engineer gives their own crew (home page or chat). An engineer whose work in the building is all MEP
+ * (HVAC, fire fighting, PHE, electrical) gives the building's MEP labour: counted apart from the civil labour, and
+ * only its MEP trades. Everyone else's crew is the civil labour.
+ */
+const PROFILES = () => F.DEFAULTS.workProfiles || [];
+const MEP_KINDS = () => PROFILES().filter((p) => p.mep).map((p) => p.key);
+/** The trades of MEP work (electrician, plumber, pipe fitter, duct fitter …; helpers and welders of MEP crews too). */
+const mepTrades = () => [...new Set([...PROFILES().filter((p) => p.mep).flatMap((p) => p.trades || []), 'other'])];
+/** A trade counted in MEP labour: an MEP trade, or one the engineer named themselves (not a known civil trade). */
+const isMepTrade = (key) => mepTrades().includes(key) || !F.DEFAULTS.trades.some((t) => t.key === key);
+/** 'mep' when all of an engineer's work in the building is MEP; otherwise null (civil). */
+const labourGroupOf = (kinds) => (kinds?.length && kinds.every((k) => MEP_KINDS().includes(k)) ? 'mep' : null);
+const kindLabel = (k) => PROFILES().find((p) => p.key === k)?.label || k;
+
+/**
+ * The kinds of work of an engineer in a building: their assignment rows there; with no row, their activities there
+ * (ducting → HVAC, brickwork → finishing …). null = all work, or nothing known (the building's main engineer).
+ */
+async function workKindsIn(engineerId, building) {
+  const project = await Project.findById(building.project).select('buildings').lean();
+  const name = building.projectBuilding || building.name;
+  const rows = T.assignmentsOf(project, name).filter((a) => String(a.engineer?._id || a.engineer) === String(engineerId));
+  if (rows.length) { const p = T.profileFor(project, name, engineerId); return p.all ? null : p.keys; }
+  const norm = (x) => String(x || '').trim().toLowerCase();
+  const acts = await WorkItem.find({ project: building.project, responsibleEngineer: engineerId }).select('building activity').lean();
+  const here = acts.filter((a) => norm(a.building) === norm(name) || norm(a.building) === norm(building.name));
+  const kinds = [...new Set(here.flatMap((a) => T.workKindsOf(a.activity)))];
+  return kinds.length ? kinds : null;
+}
+
+const hasLabour = (r) => r.labour && typeof r.labour === 'object';
+const addLabour = (recs, keep = () => true) => {
+  const out = {};
+  for (const r of recs) for (const [k, v] of Object.entries(r.labour)) if (v != null && keep(k)) out[k] = (out[k] || 0) + Number(v);
+  return out;
+};
+/** Who gave a day's labour: the engineers' names ("project office" for figures the office filled in). */
+const labourBy = (recs) => [...new Set(recs.filter(hasLabour).map((r) => (r.labourByOffice ? 'project office' : r.engineerName)).filter(Boolean))];
+
+/**
+ * A day's labour from its records, added up per trade:
+ *  - labour: the civil labour — figures the office filled in count only while no (civil) engineer gave theirs;
+ *  - labourMep: the MEP engineers' crews (only MEP trades), with labourMepBy: who gave it, their work and count.
+ */
+function labourOfDay(list) {
+  const civil = list.filter((r) => hasLabour(r) && r.labourGroup !== 'mep');
+  const mep = list.filter((r) => hasLabour(r) && r.labourGroup === 'mep');
+  const fromEngineers = civil.filter((r) => !r.labourByOffice);
+  const civilRecs = fromEngineers.length ? fromEngineers : civil;
+  const out = {
+    labour: civilRecs.length ? addLabour(civilRecs) : (list.some((r) => r.labour === null) ? null : undefined),
+    labourBy: labourBy(civilRecs), labourByOffice: civilRecs.length > 0 && !fromEngineers.length,
+    labourMep: mep.length ? addLabour(mep, isMepTrade) : undefined, labourMepBy: [],
+  };
+  for (const r of mep) {
+    const total = Object.entries(r.labour).filter(([k, v]) => v != null && isMepTrade(k)).reduce((s, [, v]) => s + Number(v), 0);
+    out.labourMepBy.push({ name: r.engineerName || 'Engineer', work: (r.labourKinds || []).map(kindLabel).join(' + ') || 'MEP', total });
+  }
+  return out;
+}
 
 /**
  * One building's reports of one day, added up (several engineers can report their floors):
@@ -54,8 +118,10 @@ const addUp = (vals) => { const v = vals.filter((x) => x != null && !Number.isNa
  * cumulative piles take the highest figure, shortages are combined, texts are joined.
  */
 function combineDay(list) {
-  if (!list || list.length <= 1) return list?.[0] || null;
-  const first = list[0];
+  if (!list || !list.length) return null;
+  if (list.length === 1) return { ...list[0], ...labourOfDay(list) };
+  // the day is shown as a report: not the office's figures or a P&M update from a home page
+  const first = list.find((r) => !SIDE_SOURCES.includes(r.source)) || list[0];
   const out = { ...first, _parts: list.length, engineers: list.map((r) => r.engineerName).filter(Boolean), floors: [...new Set(list.flatMap((r) => r.floors || []))] };
   out.piles_today = addUp(list.map((r) => r.piles_today));
   out.rigs_working = addUp(list.map((r) => r.rigs_working));
@@ -65,10 +131,20 @@ function combineDay(list) {
   const pours = list.map((r) => r.concrete).filter((c) => c !== undefined && c !== null);
   out.concrete = pours.length ? pours.flatMap((c) => (Array.isArray(c) ? c : [])) : (list.some((r) => r.concrete === null) ? null : undefined);
   out.slab = list.map((r) => r.slab).find((x) => x?.cast) || list.map((r) => r.slab).find((x) => x != null);
-  const labours = list.map((r) => r.labour).filter((l) => l && typeof l === 'object');
-  if (labours.length) { out.labour = {}; for (const l of labours) for (const [k, v] of Object.entries(l)) if (v != null) out.labour[k] = (out.labour[k] || 0) + Number(v); }
-  const pms = list.map((r) => r.pm).filter(Array.isArray);
-  if (pms.length) {
+  // labour: the civil labour and the MEP labour, each added up per trade (see labourOfDay)
+  Object.assign(out, labourOfDay(list));
+  // P&M: the building's one list as last edited (home page / office: pmShared, so nothing is counted twice) —
+  // unless a report gave P&M after that edit; otherwise the reports' P&M added up
+  const pmTime = (r) => new Date(r.pmAt || r.updatedAt || r.createdAt || 0).getTime();
+  const edited = list.filter((r) => r.pmShared && Array.isArray(r.pm)).sort((a, z) => pmTime(a) - pmTime(z)).pop();
+  const reported = list.filter((r) => !r.pmShared);
+  const pms = reported.map((r) => r.pm).filter(Array.isArray);
+  const lastReported = Math.max(0, ...reported.filter((r) => Array.isArray(r.pm)).map(pmTime));
+  if (edited && pmTime(edited) >= lastReported) {
+    out.pm = edited.pm.map((x) => ({ ...x }));
+    out.pmBy = edited.pmBy;
+    out.pmAt = edited.pmAt;
+  } else if (pms.length) {
     const by = new Map();
     for (const p of pms.flat()) { const k = String(p.type || '').toLowerCase(); const x = by.get(k) || { type: p.type, on_site: 0, working: 0, breakdown: 0 }; for (const f of ['on_site', 'working', 'breakdown']) x[f] += Number(p[f]) || 0; by.set(k, x); }
     out.pm = [...by.values()];
@@ -99,6 +175,26 @@ function combineByDay(rows) {
   return [...by.values()].map(combineDay).sort((a, z) => (a.date < z.date ? -1 : a.date > z.date ? 1 : 0));
 }
 
+/**
+ * Buildings whose plant & machinery an engineer keeps from the home page: the ones they give the daily site
+ * report for, and the ones where they have activities (a building on the Buildings page, matched by name).
+ */
+async function pmBuildingsOf(engineerId) {
+  const out = (await reportBuildingsOf(engineerId)).map((m) => m.building);
+  const acts = await WorkItem.find({ responsibleEngineer: engineerId }).select('project building').lean();
+  const norm = (x) => String(x || '').trim().toLowerCase();
+  const keys = new Set(acts.filter((a) => a.building).map((a) => `${a.project}|${norm(a.building)}`));
+  if (keys.size) {
+    const projects = [...new Set(acts.map((a) => String(a.project)))];
+    const masters = await Building.find({ active: { $ne: false }, project: { $in: projects } }).sort({ name: 1 }).lean();
+    for (const b of masters) {
+      const match = keys.has(`${b.project}|${norm(b.projectBuilding || b.name)}`) || keys.has(`${b.project}|${norm(b.name)}`);
+      if (match && !out.some((x) => String(x._id) === String(b._id))) out.push(b);
+    }
+  }
+  return out;
+}
+
 /** Buildings an engineer could report for when none is assigned: active buildings of their projects. */
 async function buildingOptions(engineer) {
   const projects = (engineer.projects || []).map(String);
@@ -117,7 +213,8 @@ async function loadBuildingContext(conv, { initiator } = {}) {
   const reportFloors = await reportFloorsOf(conv.engineer, building);
   const [allPrev, todayRecord, obs, hind] = await Promise.all([
     DailyRecord.find({ building: building._id, date: { $lt: today } }).sort({ date: 1 }).lean(),
-    DailyRecord.findOne({ building: building._id, date: today, engineer: conv.engineer }).lean(),
+    // their report of today (labour or P&M given on the home page is not a report)
+    DailyRecord.findOne({ building: building._id, date: today, engineer: conv.engineer, source: { $nin: SIDE_SOURCES } }).lean(),
     OpenItem.find({ buildingId: building._id, category: 'safety', status: 'open' }).sort({ dueDate: 1 }).lean(),
     OpenItem.find({ buildingId: building._id, category: 'hindrance', status: 'open' }).sort({ createdAt: 1 }).lean(),
   ]);
@@ -141,7 +238,8 @@ async function loadBuildingContext(conv, { initiator } = {}) {
   };
 }
 
-const rawText = (conv) => (conv.messages || []).map((m) => `${m.role === 'ai' ? 'Assistant' : 'Engineer'}: ${m.text}`).join('\n');
+// the chat kept with the day's record: the important exchanges only (no greetings, "ok", read-back "yes", re-asks)
+const rawText = (conv) => require('./importance').keptText(conv.messages);
 
 /** Save confirmed fields (and the chat so far) to the day's record. */
 async function saveFields(conv, fields, { building, engineer }) {
@@ -150,12 +248,19 @@ async function saveFields(conv, fields, { building, engineer }) {
   const floors = await reportFloorsOf(eid, building);
   const clean = {};
   for (const [k, v] of Object.entries(fields || {})) if (v !== undefined && v !== null) clean[k] = v; // "Not reported" never overwrites a value
+  // labour is this engineer's own crew: an MEP engineer's counts in the building's MEP labour
+  const kinds = clean.labour ? await workKindsIn(eid, building) : null;
+  const group = labourGroupOf(kinds);
   const set = {
     ...clean, raw_text: rawText(conv), conversation: conv._id,
     buildingName: building.name, engineer: eid, engineerName: engineer?.name, project: building.project, floors,
     source: conv.channel === 'whatsapp' ? 'whatsapp' : conv.channel === 'voice' ? 'voice' : 'chat',
+    ...(clean.pm ? { pmAt: new Date(), pmBy: engineer?.name || null } : {}),
+    ...(clean.labour ? { labourAt: new Date(), labourByOffice: false, labourGroup: group, labourKinds: group ? kinds : [] } : {}),
   };
   const rec = await DailyRecord.findOneAndUpdate({ building: building._id, date, engineer: eid }, { $set: set, $setOnInsert: { building: building._id, date } }, { upsert: true, new: true });
+  // the engineer's labour of the day: the AI asks later what the crew got done
+  if (clean.labour) await require('./productivity').onLabour({ engineer: eid, date }).catch((e) => log.error('productivity.labour_failed', { conversation: String(conv._id), error: e.message }));
   return rec;
 }
 
@@ -187,8 +292,9 @@ async function applyItemOps(conv, ops, { building, today }) {
 
 /** Has this building's report for the day been saved (any confirmed section)? Keys: building id, and "building|engineer". */
 async function reportedOn(buildingIds, date) {
-  const rows = await DailyRecord.find({ building: { $in: buildingIds }, date }).select('building engineer').lean();
+  const rows = await DailyRecord.find({ building: { $in: buildingIds }, date, source: { $nin: ['admin', 'app'] } }).select('building engineer').lean();
   return new Set(rows.flatMap((r) => [String(r.building), `${r.building}|${r.engineer}`]));
 }
 
-module.exports = { buildingOf, reportBuildingsOf, reportFloorsOf, buildingOptions, loadBuildingContext, saveFields, applyItemOps, rawText, reportedOn, combineDay, combineByDay, dayAt, F };
+module.exports = { buildingOf, reportBuildingsOf, pmBuildingsOf, SIDE_SOURCES, reportFloorsOf, buildingOptions, loadBuildingContext, saveFields, applyItemOps, rawText, reportedOn, combineDay, combineByDay, dayAt, F,
+  workKindsIn, labourGroupOf, isMepTrade, mepTrades, kindLabel, addLabour };

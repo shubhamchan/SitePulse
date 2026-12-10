@@ -58,7 +58,8 @@ router.post('/gather', guard, async (req, res) => {
   }
   try {
     const out = await calls.answerCall(conv, speech, { via: 'voice', by: conv.engineer, confidence: req.body.Confidence != null ? Number(req.body.Confidence) : null });
-    if (out.done) return twiml(res, voice.endTwiml(lastAi(conv), conv.language));
+    // the reply itself: once the call is finished the stored chat keeps only the important points, not the goodbye
+    if (out.done) return twiml(res, voice.endTwiml(out.spoken || out.message, conv.language));
     return twiml(res, voice.askTwiml(out.message, conv));
   } catch (e) {
     log.error('voice.gather_failed', { conversation: String(conv._id), error: e.message });

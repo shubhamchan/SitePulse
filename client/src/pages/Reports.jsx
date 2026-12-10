@@ -8,6 +8,10 @@ import { useRealtime } from '../lib/realtime.js';
 import { fmtDT, fmtDate } from '../lib/format.js';
 import { num } from '../lib/progress.js';
 import { Card, EmptyState, ErrorBanner, PageHeader, SearchInput, Spinner, useToast } from '../components/ui.jsx';
+import ActivitiesAbout from '../components/ActivitiesAbout.jsx';
+
+/** The report's activities with their floors (an activity deleted since: its name only). */
+const actsOf = (r) => { const a = (r.activities || []).filter((x) => x && x.activity); return a.length ? a : (r.activityNames || []).map((activity) => ({ activity })); };
 
 /** Historical PowerPoint reports, one per completed AI conversation. */
 export default function Reports() {
@@ -23,7 +27,7 @@ export default function Reports() {
   useRealtime('report:ready', () => reload({ silent: true }));
   const [busyId, setBusyId] = useState(null);
 
-  const shown = useMemo(() => (data || []).filter((r) => `${r.fileName} ${r.engineer?.name} ${r.project?.name} ${(r.activityNames || []).join(' ')}`.toLowerCase().includes(q.toLowerCase())), [data, q]);
+  const shown = useMemo(() => (data || []).filter((r) => `${r.fileName} ${r.engineer?.name} ${r.project?.name} ${(r.activityNames || []).join(' ')} ${actsOf(r).map((a) => a.floor || '').join(' ')}`.toLowerCase().includes(q.toLowerCase())), [data, q]);
   const download = (r) => { setBusyId(r._id); downloadReportFile(r._id, r.fileName).then((n) => toast(`Downloaded ${n}`)).catch((e) => toast(e.message, { type: 'error' })).finally(() => setBusyId(null)); };
 
   return (
@@ -50,7 +54,7 @@ export default function Reports() {
                 {shown.map((r) => (
                   <tr key={r._id}>
                     <td className="nowrap"><strong>{fmtDate(`${r.reportDate}T12:00:00Z`)}</strong><div className="cell-sub">Generated {fmtDT(r.generatedAt)}</div></td>
-                    <td>{(r.activityNames || []).join(', ') || '—'}<div className="cell-sub">{r.project?.name}</div></td>
+                    <td><ActivitiesAbout activities={actsOf(r)} /><div className="cell-sub">{r.project?.name}</div></td>
                     {isAdmin && <td>{r.engineer?.name || '—'}</td>}
                     <td className="small">
                       {r.summary?.sameUnit && r.summary.actual != null && <div>Today {num(r.summary.actual)} / target {num(r.summary.target)} {r.summary.unit || ''}{r.summary.shortfall > 0 && <span className="danger-text"> · short {num(r.summary.shortfall)}</span>}</div>}

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { FiArrowLeft, FiMessageSquare, FiSend, FiPhone, FiCheck, FiAlertCircle, FiClock } from 'react-icons/fi';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { FiArrowLeft, FiMessageSquare, FiSend, FiPhone, FiCheck, FiAlertCircle, FiClock, FiAlertTriangle, FiX } from 'react-icons/fi';
 import { FaWhatsapp } from 'react-icons/fa';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { emit, useRealtime } from '../lib/realtime.js';
-import { dayLabel, fmtTime, relTime } from '../lib/format.js';
+import { dayLabel, fmtDate, fmtTime, relTime } from '../lib/format.js';
 import { Avatar, EmptyState, ErrorBanner, SearchInput, Spinner } from '../components/ui.jsx';
 
 export default function Messages() {
@@ -29,6 +29,14 @@ export default function Messages() {
     if (isAdmin && !params.engineerId && threads?.length && window.innerWidth > 900) navigate(`/messages/${threads[0].engineer._id}`, { replace: true });
   }, [isAdmin, params.engineerId, threads, navigate]);
 
+  // issues not resolved by their date that no one in the office has replied to yet (kept until someone replies)
+  const [issues, setIssues] = useState([]);
+  const loadIssues = useCallback(() => { if (isAdmin) api.get('/openitems/awaiting-office').then(setIssues).catch(() => {}); }, [isAdmin]);
+  useEffect(() => { loadIssues(); }, [loadIssues]);
+  useRealtime('issue:alert', loadIssues);
+  useRealtime('issue:replied', loadIssues);
+  const issuesOf = (id) => issues.filter((i) => String(i.engineer?._id) === String(id));
+
   useRealtime('chat:message', loadThreads);
   useRealtime('chat:read', loadThreads);
   useRealtime('presence', (p) => setOnline((o) => ({ ...o, [p.userId]: p.online })));
@@ -45,6 +53,21 @@ export default function Messages() {
             <SearchInput value={q} onChange={setQ} placeholder="Search engineers" />
           </div>
           <ErrorBanner error={error} />
+          {issues.length > 0 && (
+            <div className="issue-waiting">
+              <div className="issue-waiting-head"><FiAlertTriangle /> Issues waiting for your reply ({issues.length})</div>
+              <ul>
+                {issues.map((i) => (
+                  <li key={i._id}>
+                    <Link to={i.engineer ? `/messages/${i.engineer._id}?issue=${i._id}` : `/projects/${i.project._id}`}>
+                      <strong>{i.engineer?.name || 'No engineer'}</strong> · {i.description}
+                      <span className="muted small"> — not resolved{i.dueDate ? ` by ${fmtDate(i.dueDate)}` : ''}{i.project?.name ? ` · ${i.project.name}` : ''} · {relTime(i.escalatedAt)}</span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {!threads ? <Spinner /> : shown.length === 0 ? <EmptyState title="No engineers" text="Add engineers to start chatting." action={<Link to="/engineers" className="btn btn-secondary btn-sm">Manage engineers</Link>} /> : (
             <ul>
               {shown.map((t) => {
@@ -56,6 +79,7 @@ export default function Messages() {
                       <Avatar name={t.engineer.name} size={40} online={online[id]} />
                       <div className="thread-item-main">
                         <div className="thread-item-top"><span className="thread-name">{t.engineer.name}</span><span className="thread-time">{t.lastMessage ? relTime(t.lastMessage.createdAt) : ''}</span></div>
+                        {issuesOf(id).length > 0 && <div className="thread-issue"><FiAlertTriangle /> {issuesOf(id).length} issue{issuesOf(id).length > 1 ? 's' : ''} waiting for your reply</div>}
                         <div className="thread-preview">{t.lastMessage ? `${mine ? 'You: ' : ''}${t.lastMessage.text}` : <span className="muted">No messages yet</span>}</div>
                       </div>
                       {t.unread > 0 && <span className="nav-badge">{t.unread}</span>}
@@ -71,7 +95,8 @@ export default function Messages() {
         {selectedId ? (
           <ChatThread key={selectedId} engineerId={selectedId} title={isAdmin ? selected?.engineer.name : 'Project office'}
             subtitle={isAdmin ? (online[selectedId] ? 'Online' : selected?.engineer.designation || 'Site Engineer') : 'Admins and project managers'}
-            phone={isAdmin ? selected?.engineer.phone : null} online={isAdmin && online[selectedId]} whatsapp={isAdmin && selected?.whatsapp} onRead={loadThreads} />
+            phone={isAdmin ? selected?.engineer.phone : null} online={isAdmin && online[selectedId]} whatsapp={isAdmin && selected?.whatsapp} onRead={loadThreads}
+            issues={isAdmin ? issuesOf(selectedId) : []} onReplied={loadIssues} />
         ) : (
           <EmptyState icon={FiMessageSquare} title="Select a conversation" text="Choose an engineer to start chatting." />
         )}
@@ -95,8 +120,21 @@ function WhatsAppStatus({ wa }) {
   return <div className={`wa-status ${cls}`}><FaWhatsapp /> <Icon /> {label}</div>;
 }
 
-function ChatThread({ engineerId, title, subtitle, phone, online, whatsapp, onRead }) {
+function ChatThread({ engineerId, title, subtitle, phone, online, whatsapp, onRead, issues = [], onReplied }) {
   const { user, isAdmin } = useAuth();
+  // replying about an unresolved issue: the message is the office's reply on that issue (the chatbot then
+  // stops waiting for the office, and a new date, when given, puts the issue back on the check-in schedule)
+  const [params, setParams] = useSearchParams();
+  const [replyTo, setReplyTo] = useState(params.get('issue'));
+  const [newDate, setNewDate] = useState('');
+  const issue = issues.find((i) => String(i._id) === String(replyTo)) || null;
+  const pickIssue = (id) => {
+    setReplyTo(id); setNewDate('');
+    const next = new URLSearchParams(params);
+    if (id) next.set('issue', id); else next.delete('issue');
+    setParams(next, { replace: true });
+    if (id) inputRef.current?.focus();
+  };
   const [messages, setMessages] = useState(null);
   const [error, setError] = useState(null);
   const [text, setText] = useState('');
@@ -142,6 +180,16 @@ function ChatThread({ engineerId, title, subtitle, phone, online, whatsapp, onRe
   const send = async () => {
     const t = text.trim();
     if (!t) return;
+    if (issue) {
+      setText('');
+      try {
+        const r = await api.post(`/openitems/${issue._id}/office-reply`, { text: t, ...(newDate ? { dueDate: newDate } : {}) });
+        if (r.message) setMessages((list) => ((list || []).some((x) => x._id === r.message._id) ? list : [...(list || []), r.message]));
+        pickIssue(null);
+        onReplied?.();
+      } catch (err) { setText(t); setError(err); }
+      return;
+    }
     const temp = { _id: `temp-${Date.now()}`, temp: true, text: t, engineer: engineerId, sender: { _id: user._id, name: user.name, role: user.role }, senderRole: user.role, createdAt: new Date().toISOString() };
     setMessages((list) => [...(list || []), temp]);
     setText('');
@@ -206,8 +254,24 @@ function ChatThread({ engineerId, title, subtitle, phone, online, whatsapp, onRe
         })}
         <div ref={endRef} />
       </div>
+      {isAdmin && issues.length > 0 && (
+        <div className="issue-bar">
+          {issue ? (
+            <div className="issue-reply-to">
+              <FiAlertTriangle /> <span>Replying about: <strong>{issue.description}</strong>{issue.dueDate ? <span className="muted"> (was due {fmtDate(issue.dueDate)})</span> : null}</span>
+              <label className="small">New date (optional) <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} /></label>
+              <button type="button" className="icon-btn" aria-label="Write a normal message instead" title="Write a normal message instead" onClick={() => pickIssue(null)}><FiX /></button>
+            </div>
+          ) : issues.map((i) => (
+            <div key={i._id} className="issue-row">
+              <FiAlertTriangle /> <span>Not resolved{i.dueDate ? ` by ${fmtDate(i.dueDate)}` : ''}: <strong>{i.description}</strong></span>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => pickIssue(String(i._id))}>Reply about this</button>
+            </div>
+          ))}
+        </div>
+      )}
       <form className="chat-composer" onSubmit={(e) => { e.preventDefault(); send(); }}>
-        <textarea ref={inputRef} rows={1} value={text} onChange={onChange} placeholder="Write a message…" aria-label="Message"
+        <textarea ref={inputRef} rows={1} value={text} onChange={onChange} placeholder={issue ? 'Write the reason it is not solved yet, or the plan — the engineer gets it at once…' : 'Write a message…'} aria-label="Message"
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
         <button className="btn btn-primary" disabled={!text.trim()} aria-label="Send message"><FiSend /></button>
       </form>

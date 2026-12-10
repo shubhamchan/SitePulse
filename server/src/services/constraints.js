@@ -26,7 +26,7 @@ const UTIL_POWER = /\b(power|electricity|electric supply|electrical supply|light
 const MORE_MATERIALS = [['Shuttering material', /\b(shuttering|formwork|form work)\b/], ['Bricks', /\b(bricks?|eent|int)\b/], ['Blocks', /\b(blocks?|aac)\b/], ['Tiles', /\btiles?\b/],
   ['Pipes', /\bpipes?\b/], ['Cables / wires', /\b(cables?|wires?)\b/], ['Paint', /\bpaint\b/], ['Glass', /\bglass\b/], ['Doors / windows', /\b(doors?|windows?)\b/]];
 const UTIL_WATER = /\b(water supply|no water|pani|water tanker|water shortage)\b/;
-const SITE = /\b(access|road|space|gate|traffic|neighbour|neighbor|police|encroach|site blocked|blocked)\b/;
+const SITE = /\b(access|road|space|vacant|work ?front|jagah|jagha|gate|traffic|neighbour|neighbor|police|encroach|site blocked|blocked)\b/;
 const DRAWING = /\b(drawing|drawings|design|gfc|architect|naksha|structural consultant|revised detail)\b/;
 const PAYMENT = /\b(payment|bill|billing|funds|paisa|paise)\b/;
 const SAFETY = /\b(harness|helmet|ppe|edge protection|guard ?rail|accident|injury|injured|unsafe|fall|fell|near miss|fire)\b/;

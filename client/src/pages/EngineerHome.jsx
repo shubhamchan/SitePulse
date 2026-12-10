@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { FiPhoneCall, FiMessageSquare, FiPlus, FiArrowRight, FiCheckSquare, FiClipboard } from 'react-icons/fi';
 import { api } from '../lib/api.js';
@@ -10,6 +10,9 @@ import { Badge, Card, EmptyState, ErrorBanner, PageHeader, Spinner, useToast } f
 import { PlanBar } from '../components/charts.jsx';
 import { num, actualText, plannedPercent, scheduleBadge } from '../lib/progress.js';
 import StartCallModal from '../components/StartCallModal.jsx';
+import PmCard from '../components/PmCard.jsx';
+import LabourCard from '../components/LabourCard.jsx';
+import HoverText from '../components/HoverText.jsx';
 
 export default function EngineerHome() {
   const { user } = useAuth();
@@ -19,6 +22,7 @@ export default function EngineerHome() {
   const [startOpen, setStartOpen] = useState(false);
   const navigate = useNavigate();
   const myBuildings = useAsync(() => api.get('/buildings'), []);
+  const pmBuildings = useAsync(() => api.get('/pm/mine'), []);
   const reportBuildings = myBuildings.data || [];
   const building = reportBuildings[0] || null;
   const [starting, setStarting] = useState(false);
@@ -60,7 +64,8 @@ export default function EngineerHome() {
           ))}
 
           {reportBuildings.map((b) => (
-            <Card key={b._id} title={`Daily site report · ${b.name}`}>
+            <Fragment key={b._id}>
+            <Card title={`Daily site report · ${b.name}`}>
               <div className="report-card">
                 <div>
                   {b.reportFloors?.length > 0 && <p className="report-floors"><strong>Your floors:</strong> {b.reportFloors.join(', ')}</p>}
@@ -72,6 +77,15 @@ export default function EngineerHome() {
                 <button className="btn btn-primary" onClick={() => startReport(b)} disabled={starting}><FiClipboard /> {b.lastReport === todayKey ? 'Update today\'s report' : "Start today's site report"}</button>
               </div>
             </Card>
+            </Fragment>
+          ))}
+          {/* every building the engineer works in (report or activities): today's plant & machinery (the building's
+              one shared list) and, just below it, the labour of their own crew (only they see it; the admin sees the total) */}
+          {(pmBuildings.data || []).map((b) => (
+            <Fragment key={`site-${b._id}`}>
+              <PmCard building={b} />
+              <LabourCard building={b} />
+            </Fragment>
           ))}
           {(mine.data || []).length > 0 || !building ? (
           <Card title="My activities" padded={false}>
@@ -104,8 +118,8 @@ export default function EngineerHome() {
                     <li key={o._id} className="list-row">
                       <span className={`cat-dot cat-${o.category}`} />
                       <div className="list-main">
-                        <div className="list-title">{o.description}</div>
-                        <div className="list-sub">{[cap(o.category), o.building, o.floor].filter(Boolean).join(' · ')}</div>
+                        <div className="list-title"><HoverText text={o.description} /></div>
+                        <div className="list-sub">{[cap(o.category), o.place?.building || o.building, o.place?.floor || o.floor].filter(Boolean).join(' · ')}{o.engineer?.name && String(o.engineer._id) !== String(user?._id) ? ` · reported by ${o.engineer.name}` : ''}</div>
                       </div>
                       <span className={isOverdue(o.dueDate) ? 'danger-text nowrap' : 'muted nowrap'}>{fmtShort(o.dueDate)}</span>
                     </li>

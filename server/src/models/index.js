@@ -56,6 +56,14 @@ const ProjectSchema = new Schema(
         failed: Number,
         message: String, // what happened, shown to the admin
       },
+      // after an engineer gives the day's labour, the AI asks what the crew got done (services/productivity.js)
+      productivityAsk: {
+        enabled: { type: Boolean, default: true },
+        eveningAt: { type: String, default: '18:00' }, // day shift: asked at this time (HH:mm, APP_TIMEZONE)
+        nightFrom: { type: String, default: '20:00' }, // labour given from this time = a night shift …
+        morningAt: { type: String, default: '09:00' }, // … asked the next morning at this time
+        channel: { type: String, enum: ['chat', 'whatsapp', 'voice'], default: 'chat' },
+      },
     },
   },
   { timestamps: true }
@@ -70,6 +78,11 @@ const UserSchema = new Schema(
     passwordHash: { type: String, select: false },
     role: { type: String, enum: ['admin', 'engineer'], default: 'engineer', index: true },
     designation: { type: String, default: 'Site Engineer' },
+    // working shift: the day engineer is asked their crew's work in the evening, the night engineer the next morning
+    // (not set = from the time of their labour report, see services/productivity.js)
+    shift: { type: String, enum: ['day', 'night'] },
+    // engineers of the other shift on the same building and work: each is asked about the other's activities too
+    shiftPartners: [{ type: ObjectId, ref: 'User' }],
     language: { type: String, enum: ['english', 'hinglish', 'hindi'], default: 'english' },
     projects: [{ type: ObjectId, ref: 'Project' }],
     active: { type: Boolean, default: true },
@@ -81,10 +94,15 @@ const UserSchema = new Schema(
     whatsappOptIn: { type: Boolean, default: true },
     whatsappLastInboundAt: Date, // last message received from this user on WhatsApp (opens the 24 h window)
     lastLoginAt: Date,
+    // forgot password: the user asks, an admin gives a one-time code, the user sets a new password with it
+    resetRequestedAt: Date,
+    resetCodeHash: { type: String, select: false },
+    resetCodeExpires: Date,
+    resetAttempts: { type: Number, default: 0 },
   },
   { timestamps: true }
 );
-UserSchema.set('toJSON', { transform: (doc, ret) => { delete ret.passwordHash; return ret; } });
+UserSchema.set('toJSON', { transform: (doc, ret) => { delete ret.passwordHash; delete ret.resetCodeHash; return ret; } });
 
 /* ---------------- Work item = project activity ---------------- */
 // measure "quantity": tracked as completed quantity against a total (e.g. 450 of 1216 piles) with a daily target.
@@ -234,6 +252,13 @@ const OpenItemSchema = new Schema(
     closedOn: String, // site date YYYY-MM-DD it was closed
     closedAt: Date,
     closedInConversation: { type: ObjectId, ref: 'Conversation' },
+    lastAskedAt: Date, // the last time the engineer was asked about it (check-ins are spaced from here)
+    // not resolved by its date: escalated to the project office, not asked again until the office replies
+    awaitingOffice: { type: Boolean, default: false },
+    escalatedAt: Date,
+    officeReply: String, // the office's reason / plan, passed on to the engineer
+    officeReplyAt: Date,
+    officeReplyBy: String,
   },
   { timestamps: true }
 );
@@ -251,7 +276,8 @@ const BuildingSchema = new Schema(
     engineer: { type: ObjectId, ref: 'User', index: true }, // the site engineer who reports for this building
     startDate: { type: String, required: true },
     plannedFinish: String,
-    phases: [{ phase: Number, name: String, work: String, start: String, finish: String }],
+    // finishedOn: the phase's actual finish (until then a phase past its baseline finish is late, more each day)
+    phases: [{ phase: Number, name: String, work: String, start: String, finish: String, finishedOn: String }],
     totals: { piles: Number, concreteM3: Number, slabs: Number, slabAreaM2: Number, invoiceInr: Number },
     // progress done before daily chat records started
     baseline: {
@@ -263,7 +289,15 @@ const BuildingSchema = new Schema(
       slabsCompleted: [{ slab_no: Number, completed_on: String, area_m2: Number }],
     },
     actualStart: { piles: String, concrete: String, slab: String }, // optional real start dates (strike rate)
-    monthlyTargets: [{ month: String, piles: Number, concreteM3: Number, slabAreaM2: Number, invoiceInr: Number }],
+    // the monthly plan, entered by the admin at the start of each month: piles / concrete / slab area / invoice, and
+    // items: the plan of the building's other work quantities (scopeItems), by key
+    monthlyTargets: [{
+      month: String, piles: Number, concreteM3: Number, slabAreaM2: Number, invoiceInr: Number,
+      items: [{ _id: false, key: String, qty: Number }], note: String, setBy: { type: ObjectId, ref: 'User' }, setAt: Date,
+    }],
+    // work quantities besides piles, concrete and slabs (raft area, raft concrete, brickwork …): the total, and where the
+    // work done comes from: an activity of the building (all floors), or a concrete element (raft, column …)
+    scopeItems: [{ _id: false, key: String, name: String, unit: String, total: Number, activity: String, element: String }],
     csrNorms: [{ trade: String, metric: String, manDaysPerUnit: Number }],
     plannedPM: [{ type: { type: String }, planned: Number }],
     procurementPlan: [{ material: String, label: String, unit: String, perConcreteM3: Number, leadTimeDays: Number, openingStock: Number }],
@@ -316,8 +350,15 @@ const DailyRecordSchema = new Schema(
     explanations: Schema.Types.Mixed,
     raw_text: String, // the chat as it happened (engineer and assistant lines)
     conversation: { type: ObjectId, ref: 'Conversation' },
-    source: { type: String, enum: ['chat', 'whatsapp', 'voice', 'seed', 'admin'], default: 'chat' },
+    source: { type: String, enum: ['chat', 'whatsapp', 'voice', 'seed', 'admin', 'app'], default: 'chat' }, // app: P&M / labour entered on the engineer's home page
     confirmations: [{ field: String, previous: Schema.Types.Mixed, value: Schema.Types.Mixed, note: String }], // conflicts the engineer confirmed
+    pmAt: Date, // when the P&M of this record was given (the latest P&M of the day is the building's)
+    pmBy: String, // who gave it
+    pmShared: Boolean, // this record's P&M is the building's one list of the day (edited on a home page / by the office)
+    labourAt: Date, // when the labour of this record was given (home page or chat)
+    labourByOffice: Boolean, // the labour was filled in by the project office: it counts only while no engineer gave labour that day
+    labourGroup: String, // 'mep': an MEP engineer's crew (HVAC, fire fighting, PHE, electrical), counted apart from the civil labour
+    labourKinds: [String], // that engineer's kinds of MEP work (e.g. ['electrical'])
   },
   { timestamps: true, minimize: false } // keep empty objects (conversation state / "no workers" = {})
 );
@@ -387,12 +428,19 @@ const ConversationSchema = new Schema(
         alternatives: [String], // other transcripts from the speech recogniser
         confidence: Number, // speech recogniser confidence 0–1
         check: { type: Schema.Types.Mixed }, // the chatbot's thinking on this answer: { verdict, understood, source }
+        // the chatbot's judgement of an answer: does it tell the office something? Only important answers (with
+        // the question they answered) are kept once the conversation ends (services/importance.js)
+        important: Boolean,
+        note: String, // the important point in one line
         at: { type: Date, default: Date.now },
       },
     ],
+    compactedAt: Date, // when the routine messages were left out (the conversation had ended)
+    routineRemoved: { type: Number, default: 0 }, // how many routine messages (greetings, "ok", re-asks …) were not kept
     state: { type: Schema.Types.Mixed }, // question-engine state
     // who opened the conversation: the project office (admin / schedule) asks, or the engineer reports on their own
     initiator: { type: String, enum: ['admin', 'engineer'], default: 'admin' },
+    purpose: { type: String, enum: ['productivity'] }, // productivity: the follow-up after the engineer's labour report
     // Writes that failed while the conversation went on (shown to the admin, never silently lost)
     saveErrors: [{ at: Date, step: String, error: String, answer: String }],
     summary: [String],
@@ -466,6 +514,33 @@ const RecordSchema = new Schema(
   { timestamps: true }
 );
 
+/* ---------------- Productivity follow-up (one per engineer and day with labour) ---------------- */
+// The engineer gave the day's labour: the AI asks later what the crew got done (services/productivity.js)
+const ProductivityCheckSchema = new Schema(
+  {
+    engineer: { type: ObjectId, ref: 'User', required: true, index: true },
+    engineerName: String,
+    project: { type: ObjectId, ref: 'Project', index: true },
+    date: { type: String, required: true }, // the day the shift began (a night shift: the evening it started), YYYY-MM-DD
+    labourDate: String, // the day of the engineer's labour record (a night's labour given after midnight: the next day)
+    shift: { type: String, enum: ['day', 'night'], default: 'day' },
+    labourAt: Date, // when the engineer first gave the labour that day
+    labourTotal: Number, // workers, all their buildings together
+    buildings: [{ building: { type: ObjectId, ref: 'Building' }, name: String, workers: Number }],
+    askAt: Date, // when the follow-up goes out
+    // waiting → asking → asked | already_reported (the work was updated in the shift) | nothing_to_ask (no open work)
+    // | no_workers | missed (engineer busy / server off too long) | failed | off (switched off for the project)
+    status: { type: String, enum: ['waiting', 'asking', 'asked', 'already_reported', 'nothing_to_ask', 'no_workers', 'missed', 'failed', 'off'], default: 'waiting', index: true },
+    tries: { type: Number, default: 0 },
+    askedAt: Date,
+    conversations: [{ type: ObjectId, ref: 'Conversation' }],
+    note: String, // why it was not asked, or what went wrong
+  },
+  { timestamps: true }
+);
+ProductivityCheckSchema.index({ engineer: 1, date: 1 }, { unique: true });
+ProductivityCheckSchema.index({ status: 1, askAt: 1 });
+
 /* ---------------- Report (generated PowerPoint) ---------------- */
 const ReportSchema = new Schema(
   {
@@ -499,6 +574,7 @@ module.exports = {
   Record: mongoose.model('Record', RecordSchema),
   ProgressUpdate: mongoose.model('ProgressUpdate', ProgressUpdateSchema),
   Report: mongoose.model('Report', ReportSchema),
+  ProductivityCheck: mongoose.model('ProductivityCheck', ProductivityCheckSchema),
   Building: mongoose.model('Building', BuildingSchema),
   DailyRecord: mongoose.model('DailyRecord', DailyRecordSchema),
   ConstraintRule: mongoose.model('ConstraintRule', ConstraintRuleSchema),

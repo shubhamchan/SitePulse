@@ -116,7 +116,7 @@ test('ambiguous number is clarified; totals cannot go down', () => {
 
 test('target met: no reason asked; Hindi answer understood', () => {
   const r = run(ctx(), ['आज २२ पाइल्स हुए', '20', 'nahi', 'haan']);
-  assert.match(r.log[2], /Good, that is 2 piles above the planned target of 20/);
+  assert.match(r.log[2], /that is 2 piles above the planned target of 20/);
   assert.equal(r.pu.todayQuantity, 22);
   assert.equal(r.state.mode, 'done');
 });
@@ -141,7 +141,7 @@ test('answer in a different unit is questioned before it is saved', () => {
 test('an implausibly high daily figure must be confirmed', () => {
   const r = run(ctx(), ['Today 95 piles completed', 'sorry, 25 piles']);
   assert.match(r.log[2], /95 piles in one day is more than three times the daily target of 20 piles\. Please confirm/);
-  assert.match(r.log[4], /Good, that is 5 piles above the planned target of 20/);
+  assert.match(r.log[4], /that is 5 piles above the planned target of 20/);
   assert.equal(r.pu.todayQuantity, 25);
   const kept = run(ctx(), ['Today 70 piles completed', 'yes, two extra rigs worked']);
   assert.equal(kept.pu.todayQuantity, 70);

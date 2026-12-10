@@ -24,7 +24,8 @@ router.get('/', wrap(async (req, res) => {
   ['project', 'engineer'].forEach((k) => req.query[k] && (q[k] = req.query[k]));
   if (req.query.from || req.query.to) q.reportDate = { ...(req.query.from ? { $gte: req.query.from } : {}), ...(req.query.to ? { $lte: req.query.to } : {}) };
   const list = await Report.find(q).sort({ generatedAt: -1 }).limit(Math.min(+req.query.limit || 200, 1000))
-    .populate('project', 'name').populate('engineer', 'name').populate('conversation', 'channel createdAt completedAt').lean();
+    .populate('project', 'name').populate('engineer', 'name').populate('conversation', 'channel createdAt completedAt')
+    .populate('activities', 'activity building floor').lean(); // each activity with its floor (shown floor by floor on hover)
   res.json(list);
 }));
 

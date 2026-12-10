@@ -29,6 +29,19 @@ router.patch('/settings/:projectId', wrap(async (req, res) => {
     if (b.autoRound.channel !== undefined && !['chat', 'whatsapp', 'voice'].includes(b.autoRound.channel)) return res.status(400).json({ error: 'Invalid channel' });
     for (const k of ['enabled', 'time', 'channel']) if (b.autoRound[k] !== undefined) set[`settings.autoRound.${k}`] = k === 'enabled' ? Boolean(b.autoRound[k]) : b.autoRound[k];
   }
+  if (b.productivityAsk) {
+    const pa = b.productivityAsk;
+    const HM = /^([01]\d|2[0-3]):[0-5]\d$/;
+    for (const k of ['eveningAt', 'nightFrom', 'morningAt']) if (pa[k] !== undefined && !HM.test(pa[k])) return res.status(400).json({ error: 'Times must be HH:mm (24-hour)' });
+    if (pa.channel !== undefined && !['chat', 'whatsapp', 'voice'].includes(pa.channel)) return res.status(400).json({ error: 'Invalid channel' });
+    const cur = (await Project.findById(req.params.projectId).select('settings.productivityAsk').lean())?.settings?.productivityAsk || {};
+    const evening = pa.eveningAt ?? cur.eveningAt ?? '18:00';
+    const night = pa.nightFrom ?? cur.nightFrom ?? '20:00';
+    const morning = pa.morningAt ?? cur.morningAt ?? '09:00';
+    if (night <= evening) return res.status(400).json({ error: 'The night shift must start after the evening follow-up time.' });
+    if (morning < '05:00' || morning >= evening) return res.status(400).json({ error: 'The morning follow-up must be between 05:00 and the evening time.' });
+    for (const k of ['enabled', 'eveningAt', 'nightFrom', 'morningAt', 'channel']) if (pa[k] !== undefined) set[`settings.productivityAsk.${k}`] = k === 'enabled' ? Boolean(pa[k]) : pa[k];
+  }
   if (b.checks !== undefined) {
     if (!['combined', 'detailed', 'none'].includes(b.checks)) return res.status(400).json({ error: 'checks must be combined, detailed or none' });
     set['settings.checks'] = b.checks;

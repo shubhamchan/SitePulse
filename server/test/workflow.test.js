@@ -144,12 +144,19 @@ test('3. engineer answers; AI follows up from stored data and targets', async ()
   assert.equal(r.status, 400, 'a completed conversation cannot be answered again');
 });
 
-test('4. extracted data, history and transcript are stored', async () => {
+test('4. extracted data, history and the important points of the chat are stored', async () => {
   let r = await call('GET', `/api/conversations/${S.conversation}`, { token: S.admin });
   const conv = r.data;
   assert.equal(conv.status, 'completed');
   assert.equal(conv.communicationStatus, 'completed');
-  assert.equal(conv.messages.length, 13);
+  // only the important exchanges are kept: the figures, the reason, the rig and tomorrow's plan, each with its
+  // question — "No" (no other issue), the read-back, "yes" and the closing message are left out
+  assert.ok(conv.compactedAt);
+  assert.deepEqual(conv.messages.filter((m) => m.role === 'engineer').map((m) => m.text), ['Today, we completed 15 piles.', 'One rig machine was under maintenance.', 'Yes, it is operational.', '20 piles.']);
+  assert.equal(conv.messages.length, 8);
+  assert.equal(conv.routineRemoved, 5);
+  assert.ok(conv.messages.filter((m) => m.role === 'engineer').every((m) => m.important === true && m.note));
+  assert.match(conv.messages[2].text, /Why were only 15 piles completed today\?/);
   assert.ok(conv.messages.every((m) => m.at));
   const pu = conv.progressUpdates[0];
   assert.equal(pu.previousQuantity, 450);
@@ -183,6 +190,8 @@ test('5. report is saved once, listed and downloadable as a real .pptx', async (
   assert.equal(r.data.length, 1);
   const rep = r.data[0];
   assert.equal(rep.summary.shortfall, 5);
+  // each activity comes with its building and floor (the Reports page lists them floor by floor on hover)
+  assert.deepEqual(rep.activities.map((a) => [a.activity, a.building, a.floor]), [['Pile Installation', 'Tower A', 'Foundation']]);
   r = await call('GET', `/api/reports/file/${rep._id}`, { token: S.admin });
   assert.equal(r.status, 200);
   assert.match(r.headers.get('content-type'), /presentationml/);

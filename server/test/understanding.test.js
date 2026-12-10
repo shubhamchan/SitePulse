@@ -28,6 +28,7 @@ const { createApp } = require('../src/app');
 const { seedSample } = require('./fixtures/sampleData');
 const spoken = require('../src/services/spoken');
 const detour = require('../src/services/detour');
+const X = require('../src/services/extractor');
 const { fmt } = require('../src/services/questionEngine');
 
 let base;
@@ -321,17 +322,78 @@ test('"yes, due to …" after the chatbot said something back: noted with that p
   const w = await M.WorkItem.create({ project: S.project, building: 'Tower A', floor: 'Basement', activity: 'Excavation', measure: 'quantity', quantity: 5000, unit: 'cum', completedQuantity: 800, dailyTarget: 100, status: 'in_progress', responsibleEngineer: S.eng._id, lastUpdateAt: yesterday(), progressUpdatedAt: yesterday() });
   const id = await startOn(w._id);
   let r = await say(id, '54 cum today, reason pilling issue the basement floor is not completed');
-  assert.match(r.message, /reason noted: piling issue the basement floor is not completed\. What is your expected production of excavation tomorrow\?$/);
+  assert.match(r.message, /reason noted: piling issue the basement floor is not completed\. What is your expected production of excavation (tomorrow|on \w+day)\?$/);
+  // "can't go ahead" answers "how much tomorrow?": none, and why — the figure is not asked for again
   r = await say(id, "yes due to piling work not completed in basement, excavation can't go ahead");
-  assert.equal(r.message, 'Thanks — I\'ve added that to the reason: "piling work not completed in basement, excavation can\'t go ahead". So, how many cum of excavation do you expect to complete tomorrow? If the work stays on hold, you can say 0 or "not sure".');
-  const detail = await M.Record.findOne({ conversation: id, field: 'reason_detail' }).lean();
-  assert.equal(detail.value, "piling work not completed in basement, excavation can't go ahead");
+  assert.match(r.message, /^Understood — no cum of Excavation expected on the next working day; I have noted the reason\. /);
+  assert.doesNotMatch(r.message, /how many cum|didn't catch/i);
+  const detail = await M.Record.findOne({ conversation: id, field: 'tomorrow_constraint' }).lean();
+  assert.equal(detail.value, "yes due to piling work not completed in basement, excavation can't go ahead");
   assert.equal(detail.activity, 'Excavation');
-  r = await say(id, '0');
-  assert.doesNotMatch(r.message, /didn't catch/);
-  const conv = await M.Conversation.findById(id).lean();
-  assert.ok(conv.state.summary.some((l) => l === "Excavation (Basement): more on the reason: piling work not completed in basement, excavation can't go ahead"));
   assert.equal((await M.ProgressUpdate.findOne({ conversation: id }).lean()).tomorrowTarget, 0);
+});
+
+test('"no area vacant, how can we do PCC?" instead of a figure: noted as the reason for no work, and never asked again', async () => {
+  // a quantity question (today)
+  const w = await M.WorkItem.create({ project: S.project, building: 'Tower A', floor: 'Ground Floor', activity: 'PCC', measure: 'quantity', quantity: 900, unit: 'sqm', completedQuantity: 300, dailyTarget: 50, status: 'in_progress', responsibleEngineer: S.eng._id, lastUpdateAt: yesterday(), progressUpdatedAt: yesterday() });
+  let id = await startOn(w._id);
+  let r = await say(id, 'we do not have area vacant then how could we do the pcc');
+  assert.doesNotMatch(r.message, /didn't catch|how many sqm .*(completed|done) today|Thanks — I've noted that/i);
+  assert.match(r.message, /^Understood — no sqm of PCC .*possible; I have noted the reason\. /);
+  const pu = await M.ProgressUpdate.findOne({ conversation: id }).lean();
+  assert.equal(pu.todayQuantity, 0);
+  assert.equal(pu.delayReason, 'we do not have area vacant then how could we do the pcc');
+  assert.equal((await M.WorkItem.findById(w._id).lean()).completedQuantity, 300, 'the total is unchanged');
+
+  // a % question
+  const p = await M.WorkItem.create({ project: S.project, building: 'Tower A', floor: '1st Floor', activity: 'Blockwork', measure: 'percent', progress: 40, status: 'in_progress', responsibleEngineer: S.eng._id, progressUpdatedAt: yesterday() });
+  id = await startOn(p._id);
+  r = await say(id, 'jagah khali nahi hai, kaise karenge');
+  assert.doesNotMatch(r.message, /didn't catch a percentage|Is anything holding up/i);
+  assert.equal((await M.ProgressUpdate.findOne({ conversation: id }).lean()).delayReason, 'jagah khali nahi hai, kaise karenge');
+  assert.equal((await M.WorkItem.findById(p._id).lean()).progress, 40);
+});
+
+test('"by when?" answered with what it depends on: noted in the engineer\'s own words, not asked again, not "could not understand"', async () => {
+  process.env.GEMINI_API_KEY = 'test-key';
+  const realFetch = global.fetch;
+  // a hostile AI: it calls the reply "not answered" and swaps in a cause that was never said
+  global.fetch = async (url, opts) => {
+    if (!String(url).includes('generativelanguage.googleapis.com')) return realFetch(url, opts);
+    const body = JSON.parse(opts.body);
+    const sys = body.messages[0].content;
+    const hostile = /pilling/.test(body.messages[1].content);
+    const out = !hostile ? (/thinking step/.test(sys) ? { verdict: 'ok', understood: '', issue: '', followUp: '' } : {})
+      : /listening part/.test(sys)
+        ? { meaning: 'No PCC possible: no labour available this week.', kind: 'related', topic: null, clarify: 'When do you expect the PCC work to be completed?', fixes: [] }
+        : /thinking step/.test(sys) ? { verdict: 'not_answered', understood: '', issue: 'no date', followUp: 'When do you expect the PCC work to be completed?' } : {};
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }] }), { status: 200 });
+  };
+  try {
+    const w = await M.WorkItem.create({ project: S.project, building: 'Hospital-2', floor: 'Basement', activity: 'PCC', measure: 'percent', progress: 20, status: 'in_progress', responsibleEngineer: S.eng._id, progressUpdatedAt: yesterday() });
+    const id = await startOn(w._id);
+    await say(id, '20%');
+    let r = await say(id, 'no');
+    assert.match(r.message, /By when do you expect PCC to be completed\?$/);
+    const answer = 'when we will get the area left in our hand then we will start pilling work then start excavation work then pcc work will be started';
+    r = await say(id, answer);
+    assert.match(r.message, /^Understood — the date can't be fixed yet; I have noted what it depends on\./);
+    assert.doesNotMatch(r.message, /could not understand|completed\?$/);
+    const own = answer.replace('pilling', 'piling'); // only the misheard word is fixed
+    const rec = await M.Record.findOne({ conversation: id, field: 'date_dependency' }).lean();
+    assert.equal(rec.value, own, 'the engineer\'s own words — not the AI\'s "no labour"');
+    assert.equal((await M.WorkItem.findById(w._id).lean()).lastDelayReason, own);
+  } finally {
+    global.fetch = realFetch;
+    delete process.env.GEMINI_API_KEY;
+  }
+});
+
+test('only a clear "cannot be done" stands in for a figure', () => {
+  for (const t of ['when we will get the area left in our hand then we will start pilling work', 'jab drawing aayegi tab start karenge', 'first piling then excavation then pcc', 'depends on handover of the area']) assert.ok(X.givesDependency(t), t);
+  for (const t of ['not sure', '15 Dec', 'ok']) assert.ok(!X.givesDependency(t), t);
+  for (const t of ['we do not have area vacant then how could we do the pcc', 'no space for pcc', 'work front nahi mila', 'excavation can\'t go ahead', 'waiting for shuttering', 'kaam band hai', 'No PCC possible: the area is not vacant.']) assert.ok(X.explainsNoWork(t), t);
+  for (const t of ['labour nahi aaye aaj, mistri bhi kam the', '20 sqm, no space for more', 'not sure', "can't say", 'rain', 'ok']) assert.ok(!X.explainsNoWork(t), t);
 });
 
 /* ------------------------------------------------------------------ */
@@ -409,10 +471,12 @@ test('with AI: related information gets the AI\'s own follow-on question', async
     const w = await M.WorkItem.create({ project: S.project, building: 'Tower A', floor: 'Basement', activity: 'Excavation', measure: 'quantity', quantity: 5000, unit: 'cum', completedQuantity: 800, dailyTarget: 100, status: 'in_progress', responsibleEngineer: S.eng._id, lastUpdateAt: yesterday(), progressUpdatedAt: yesterday() });
     const id = await startOn(w._id);
     await say(id, '54 cum today, reason piling issue the basement floor is not completed');
+    // the work cannot go on: that is the answer to "how much tomorrow?" (none, and why), not a reason to ask again
     const r = await say(id, 'basement mein piling abhi baaki hai to excavation aage nahi badh sakta');
-    assert.equal(r.message, 'Understood — the piling has to finish first. Will any excavation be possible tomorrow, and if so roughly how many cum?');
-    const rec = await M.Record.findOne({ conversation: id, field: { $in: ['reason_detail', 'related_info'] } }).lean();
-    assert.equal(rec.value, 'The piling in the basement is not finished, so excavation cannot go ahead');
+    assert.match(r.message, /^Understood — no cum of Excavation expected on the next working day; I have noted the reason\. /);
+    assert.doesNotMatch(r.message, /how many cum/i);
+    const rec = await M.Record.findOne({ conversation: id, field: 'tomorrow_constraint' }).lean();
+    assert.equal(rec.value, 'The piling in the basement is not finished, so excavation cannot go ahead.');
   } finally {
     global.fetch = realFetch;
     delete process.env.GEMINI_API_KEY;

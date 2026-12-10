@@ -5,6 +5,7 @@ const wrap = require('../utils/wrap');
 const M = require('../models');
 const R = require('../services/buildingRollup');
 const P = require('../services/planning');
+const { withPlace } = require('../services/itemPlace');
 
 /**
  * The project's buildings, each with all its floors together: one entry per building
@@ -49,7 +50,7 @@ router.get('/dashboard', requireRole('admin'), wrap(async (req, res) => {
   const soon = new Date(Date.now() + 14 * 864e5);
   const [projects, openItems, milestones, conversations, toVerify, activeCalls, callsToday] = await Promise.all([
     Project.countDocuments(),
-    OpenItem.find({ ...p, status: 'open' }).sort({ dueDate: 1 }).populate('project', 'name').lean(),
+    OpenItem.find({ ...p, status: 'open' }).sort({ dueDate: 1 }).populate('project', 'name').populate('engineer', 'name').populate('workItem', 'activity building floor').lean(),
     Milestone.find({ ...p, status: { $ne: 'completed' }, $or: [{ plannedDate: { $lte: soon } }, { revisedDate: { $lte: soon } }, { status: { $in: ['at_risk', 'delayed'] } }] })
       .sort({ plannedDate: 1 }).populate('project', 'name').lean(),
     Conversation.find(p).sort({ createdAt: -1 }).limit(8).select('-state -messages').populate('project', 'name').populate('engineer', 'name').lean(),
@@ -65,7 +66,7 @@ router.get('/dashboard', requireRole('admin'), wrap(async (req, res) => {
       overdueItems: openItems.filter((o) => o.dueDate && new Date(o.dueDate) < now).length,
       milestonesAtRisk: milestones.filter((m) => ['at_risk', 'delayed'].includes(m.status)).length,
     },
-    openItems, milestones, conversations,
+    openItems: openItems.map(withPlace), milestones, conversations,
   });
 }));
 
@@ -75,11 +76,11 @@ router.get('/me/home', wrap(async (req, res) => {
   const [activeCalls, recentCalls, openItems, unread, lastMessage] = await Promise.all([
     Conversation.find({ engineer: me, status: 'active' }).sort({ createdAt: -1 }).select('-state -messages -report -saveErrors').populate('project', 'name').lean(),
     Conversation.find({ engineer: me, status: { $ne: 'active' } }).sort({ createdAt: -1 }).limit(5).select('-state -messages -report -saveErrors').populate('project', 'name').lean(),
-    OpenItem.find({ status: 'open', $or: [{ engineer: me }, { responsible: req.user.name }] }).sort({ dueDate: 1 }).populate('project', 'name').lean(),
+    OpenItem.find({ status: 'open', $or: [{ engineer: me }, { responsible: req.user.name }] }).sort({ dueDate: 1 }).populate('project', 'name').populate('engineer', 'name').populate('workItem', 'activity building floor').lean(),
     Message.countDocuments({ engineer: me, senderRole: { $ne: 'engineer' }, readByEngineerAt: null }),
     Message.findOne({ engineer: me }).sort({ createdAt: -1 }).populate('sender', 'name role').lean(),
   ]);
-  res.json({ activeCalls, recentCalls, openItems, unread, lastMessage });
+  res.json({ activeCalls, recentCalls, openItems: openItems.map(withPlace), unread, lastMessage });
 }));
 
 // Per-project summary cards

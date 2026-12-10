@@ -15,9 +15,9 @@ router.get('/overview', wrap(async (req, res) => {
     WorkItem.find({ ...pq }).select('-history').lean(),
     Project.find(req.query.project ? { _id: req.query.project } : {}).select('name settings').lean(),
     ProgressUpdate.find({ ...pq, date: { $gte: since } }).sort({ reportedAt: -1 }).lean(),
-    Conversation.find({ ...pq, $or: [{ status: 'active' }, { createdAt: { $gte: startOfToday } }] }).select('-state -messages').populate('engineer', 'name').populate('activities', 'activity').lean(),
+    Conversation.find({ ...pq, $or: [{ status: 'active' }, { createdAt: { $gte: startOfToday } }] }).select('-state -messages').populate('engineer', 'name').populate('activities', 'activity building floor').lean(),
     OpenItem.find({ ...pq, status: 'open' }).lean(),
-    Report.find({ ...pq, status: 'ready' }).sort({ generatedAt: -1 }).limit(6).populate('engineer', 'name').lean(),
+    Report.find({ ...pq, status: 'ready' }).sort({ generatedAt: -1 }).limit(6).populate('engineer', 'name').populate('activities', 'activity building floor').lean(),
     User.find({ role: 'engineer', deletedAt: null }).select('name').lean(),
   ]);
   const proj = Object.fromEntries(projects.map((p) => [String(p._id), p]));
@@ -93,9 +93,10 @@ router.get('/actions', wrap(async (req, res) => {
   const q = {};
   ['project', 'status', 'category', 'engineer'].forEach((k) => req.query[k] && (q[k] = req.query[k]));
   const items = await OpenItem.find(q).sort({ status: -1, dueDate: 1, createdAt: -1 }).limit(Math.min(+req.query.limit || 500, 2000))
-    .populate('project', 'name').populate('workItem', 'activity unit').populate('engineer', 'name').lean();
+    .populate('project', 'name').populate('workItem', 'activity unit building floor').populate('engineer', 'name').lean();
   const today = P.dayKey();
-  res.json(items.map((o) => ({ ...o, overdue: o.status === 'open' && Boolean(o.dueDate) && P.dayKey(o.dueDate) < today })));
+  const { withPlace } = require('../services/itemPlace');
+  res.json(items.map(withPlace).map((o) => ({ ...o, overdue: o.status === 'open' && Boolean(o.dueDate) && P.dayKey(o.dueDate) < today })));
 }));
 
 module.exports = router;

@@ -276,6 +276,29 @@ test('with AI: every answer is thought through — "unclear" / "not answered" ge
   }
 });
 
+test('with AI: a valid answer said in a roundabout way is taken, even when the AI calls it unclear — the question is not asked again', async () => {
+  process.env.GEMINI_API_KEY = 'test-key';
+  const realFetch = global.fetch;
+  // the AI misjudges both steps: "unclear" when listening, "not answered" when thinking
+  global.fetch = async (url, opts) => {
+    if (!String(url).includes('generativelanguage.googleapis.com')) return realFetch(url, opts);
+    const sys = JSON.parse(opts.body).messages[0].content;
+    const out = /listening part/.test(sys) ? { meaning: '', kind: 'unclear', topic: null, clarify: 'Sorry, how much of the brickwork is done?', fixes: [] }
+      : /thinking step/.test(sys) ? { verdict: 'not_answered', understood: '', issue: 'unclear', followUp: 'How much of the Brickwork is done now, in percent?' } : {};
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(out) } }] }), { status: 200 });
+  };
+  try {
+    const id = await startOn(S.brick._id);
+    const r = await say(id, 'dekho sir kaam to chal raha hai, mistri log lage hue hain, abhi tak 20% ho gaya hoga');
+    assert.ok(!r.clarify, 'not asked again');
+    assert.doesNotMatch(r.message, /how much of the brickwork|could not understand/i);
+    assert.equal((await M.WorkItem.findById(S.brick._id).lean()).progress, 20);
+  } finally {
+    global.fetch = realFetch;
+    delete process.env.GEMINI_API_KEY;
+  }
+});
+
 test('daily report: nonsense to a section question is asked again; after two tries the section is Not reported', async () => {
   await M.Conversation.updateMany({ status: 'active' }, { $set: { status: 'completed' } });
   await M.DailyRecord.deleteMany({ building: S.hospital._id, date: P.dayKey() });

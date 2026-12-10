@@ -185,6 +185,7 @@ export default function RoundModal({ open, onClose, projectId: initialProject, o
             </div>
           )}
           {plan.notStarted.length > 0 && <p className="muted small">Not asked yet because the planned start is in the future: {plan.notStarted.map((a) => a.activity).join(', ')}. Change the planned start to today or earlier to include them.</p>}
+          {plan.resting?.length > 0 && <p className="muted small">Not asked today — a completion date was given and the next check-in is later: {plan.resting.map((a) => `${a.activity}${a.promisedDate ? ` (by ${new Date(a.promisedDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})` : ''}`).join(', ')}.</p>}
           {plan.upToDate.length > 0 && plan.groups.length > 0 && <p className="muted small">Already updated today: {plan.upToDate.map((a) => a.activity).join(', ')}</p>}
         </div>
       )}

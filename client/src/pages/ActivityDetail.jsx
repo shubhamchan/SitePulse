@@ -11,6 +11,7 @@ import { Badge, Card, EmptyState, ErrorBanner, PageHeader, Spinner, useToast } f
 import { PlanActualChart, DailyBars, PlanBar } from '../components/charts.jsx';
 import ActivityModal from '../components/ActivityModal.jsx';
 import StartCallModal from '../components/StartCallModal.jsx';
+import HoverText from '../components/HoverText.jsx';
 
 const shortKey = (k) => (k ? new Date(`${k}T12:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : '');
 
@@ -109,7 +110,7 @@ export default function ActivityDetail() {
               <li key={o._id} className={`list-row ${o.status === 'closed' ? 'is-closed' : ''}`}>
                 <span className={`cat-dot cat-${o.category}`} />
                 <div className="list-main">
-                  <div className="list-title">{o.description}</div>
+                  <div className="list-title"><HoverText text={o.description} /></div>
                   <div className="list-sub">{o.responsible || 'Not assigned'} · <span className={o.status === 'open' && isOverdue(o.dueDate) ? 'danger-text' : ''}>due {fmtShort(o.dueDate)}</span></div>
                 </div>
                 <Badge value={o.status === 'open' && isOverdue(o.dueDate) ? 'overdue' : o.status} />

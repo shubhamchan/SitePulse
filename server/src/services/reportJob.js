@@ -44,7 +44,7 @@ async function generateReport(conversationId, { force = false } = {}) {
   const data = await collectReportData(conversationId);
   const conv = data.conversation;
   const version = existing ? (existing.version || 1) + (force ? 1 : 0) : 1;
-  const names = data.activities.map((a) => a.activity);
+  const names = [...new Set(data.activities.map((a) => a.activity))]; // one name per activity, not one per floor
   const label = names.length === 1 ? names[0] : names.length ? `${names.length}-activities` : `${conv.building}-${conv.floor}`;
   const fileName = `Site_${safe(data.project.name)}_${safe(label)}_${data.reportDate}_${String(conv._id).slice(-6)}_v${version}.pptx`;
 

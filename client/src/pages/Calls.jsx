@@ -7,6 +7,7 @@ import { useAuth } from '../lib/auth.jsx';
 import { useAsync } from '../lib/useAsync.js';
 import { useRealtime } from '../lib/realtime.js';
 import { fmtDT, relTime } from '../lib/format.js';
+import ActivitiesAbout from '../components/ActivitiesAbout.jsx';
 import { Avatar, Badge, Card, EmptyState, ErrorBanner, PageHeader, SearchInput, Segmented, Spinner, useToast } from '../components/ui.jsx';
 import StartCallModal from '../components/StartCallModal.jsx';
 import RoundModal from '../components/RoundModal.jsx';
@@ -34,7 +35,7 @@ export default function Calls() {
 
   return (
     <>
-      <PageHeader title={isAdmin ? 'AI conversations' : 'My site updates'} subtitle={isAdmin ? 'Ongoing, completed and pending conversations with full transcripts and PowerPoint reports.' : 'Your AI site updates and their full transcripts.'}
+      <PageHeader title={isAdmin ? 'AI conversations' : 'My site updates'} subtitle={isAdmin ? 'Ongoing, completed and pending conversations with their important points and PowerPoint reports.' : 'Your AI site updates and their important points.'}
         actions={<>
           <button className={`btn ${isAdmin ? 'btn-secondary' : 'btn-primary'}`} onClick={() => setStartOpen(true)}><FiPlus /> {isAdmin ? 'Conversation' : 'Start my update'}</button>
           {isAdmin && <button className="btn btn-primary" onClick={() => setRoundOpen(true)}><FiCpu /> Run AI update round</button>}
@@ -64,7 +65,7 @@ export default function Calls() {
                   <tr key={c._id}>
                     <td className="nowrap"><Link to={`/calls/${c._id}`} className="strong-link">{fmtDT(c.createdAt)}</Link><div className="cell-sub">{relTime(c.createdAt)}</div></td>
                     {isAdmin && <td><span className="person"><Avatar name={c.engineer?.name || '?'} size={28} />{c.engineer?.name || 'Former engineer'}</span></td>}
-                    <td>{c.scope === 'building' ? `Daily site report${c.building ? ` · ${c.building}` : ''}` : c.scope === 'engineer' ? (c.activities || []).map((a) => a.activity).join(', ') || 'Assigned activities' : `${c.building} · ${c.floor}`}<div className="cell-sub">{c.project?.name}{c.trigger === 'schedule' ? ' · automatic' : c.trigger === 'round' ? ' · update round' : ''}</div></td>
+                    <td>{c.scope === 'building' ? `Daily site report${c.building ? ` · ${c.building}` : ''}` : c.scope === 'engineer' ? <ActivitiesAbout activities={c.activities} fallback="Assigned activities" /> : `${c.building} · ${c.floor}`}<div className="cell-sub">{c.project?.name}{c.trigger === 'schedule' ? ' · automatic' : c.trigger === 'round' ? ' · update round' : ''}</div></td>
                     <td className="nowrap">{(() => { const [Icon, label] = CHANNEL[c.channel] || CHANNEL.chat; return <span className="chan"><Icon className={c.channel === 'whatsapp' ? 'wa-green' : ''} /> {label}</span>; })()}</td>
                     <td>{c.recordCount}{c.verifyCount > 0 && <span className="danger-text small"> · {c.verifyCount} to verify</span>}</td>
                     <td><Badge value={c.status === 'active' && c.communicationStatus && c.communicationStatus !== 'in_progress' ? c.communicationStatus : c.status} />{c.communicationError && <div className="cell-sub danger-text">{c.communicationError.slice(0, 80)}</div>}</td>

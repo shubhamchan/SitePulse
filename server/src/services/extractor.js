@@ -238,6 +238,49 @@ function isComplete(text) {
 function isNotStarted(text) {
   return /\b(not started|not yet started|start nahi|shuru nahi|abhi start nahi|yet to start)\b/.test(norm(text));
 }
+/**
+ * "We don't have the area vacant, how can we do the PCC?" — no figure, but the reason the work cannot be done.
+ * Asked for a quantity or a %, this is an answer (no work, and why), not a reply to be asked again.
+ */
+const BLOCKED = new RegExp([
+  // no space / area / front / access …
+  String.raw`\b(no|nahi|nahin|not|without|bina)\b[^.?!]{0,30}\b(space|area|jagah|jagha|front|work ?front|access|place|clearance|vacant|khali|handover|handed over)\b`,
+  String.raw`\b(space|area|jagah|jagha|front|work ?front|access|place)\b[^.?!]{0,25}\b(nahi|nahin|not|occupied|blocked|engaged)\b`,
+  // "how can we do it", "kaise karenge"
+  String.raw`\bhow (can|could|will|would|do|shall|should|to) (we|i|be|they|it|the|work)\b`,
+  String.raw`\b(kaise|kese|kaise karenge|kaise kare)\b`,
+  // cannot / not possible / stopped / on hold / waiting
+  String.raw`\b(can't|cannot|can not|couldn't|could not|unable|not possible|impossible|not feasible)\b`,
+  String.raw`\bnahi (ho sakta|ho sakti|ho payega|ho paya|ho pa raha|kar sakte|kar paye|kar pa rahe|hua|hui|hoga|chala|chal raha)\b`,
+  String.raw`\b(on hold|hold pe|hold par|stopped|ruka|ruka hua|ruk gaya|band hai|band tha|kaam band|work stopped|no work)\b`,
+  String.raw`\b(waiting for|wait for|waiting on|intezaar|intezar)\b`,
+  String.raw`\bno\b[^.?!]{0,30}\bpossible\b`,
+  String.raw`\b(not able|can't go ahead|cannot go ahead|start nahi|strike|hartal|nobody came|koi nahi aaya)\b`,
+].join('|'));
+/** Only a clear "it cannot be done" counts: "labour kam the" is a reason, but some work may still have been done. */
+function explainsNoWork(text) {
+  const x = norm(text);
+  if (/\d/.test(x) || isUnknown(text) || /\b(can't|cannot|can not|not able to) (say|tell|confirm)\b/.test(x)) return false;
+  return BLOCKED.test(x);
+}
+
+/**
+ * "When we get the area, piling first, then excavation, then PCC" — no date, but what the date depends on.
+ * Asked "by when?", this is an answer (the date cannot be fixed yet, and why), not a reply to be asked again.
+ */
+const DEPENDS = new RegExp([
+  String.raw`\b(when|once|after|jab|jaise hi|until|till|unless)\b[^.?!]{0,60}\b(get|gets|got|receive|received|handover|hand over|handed|clear|cleared|vacant|complete|completed|finish|finished|over|start|starts|started|mil|milega|milegi|mile|mil jaye|ho jayega|ho jaye|hoga|aayega|aaye|aa jaye|khali)\b`,
+  String.raw`\b(depends on|depend on|dependent on|depending on|subject to|nirbhar)\b`,
+  String.raw`\bfirst\b[^.?!]{0,80}\bthen\b`,
+  String.raw`\b(pehle|pahle)\b[^.?!]{0,80}\b(phir|fir|uske baad|then|tab)\b`,
+  String.raw`\bjab\b[^.?!]{0,80}\btab\b`,
+  String.raw`\bthen (we will|we'll|we can|only) (start|begin|do)\b`,
+].join('|'));
+function givesDependency(text) {
+  const x = norm(text);
+  return !isUnknown(text) && (DEPENDS.test(x) || explainsNoWork(text));
+}
+
 function isUnknown(text) {
   return /\b(don'?t know|do not know|not sure|pata nahi|malum nahi|not decided|not assigned|tbd|will confirm|confirm karke)\b/.test(norm(text));
 }
@@ -352,6 +395,6 @@ module.exports = {
   confirmYes,
   quantityKind, extractQuantity, extractNumber, findEquipment, operationalStatus, normalizeText: norm,
   extractPercent, extractDate, extractDays, extractCount, yesNo, findMaterials, classifyReason,
-  isOnTrack, isNothing, mentionsDelay, isNoChange, isNotStarted, isComplete, isUnknown, extractResponsible,
+  isOnTrack, isNothing, mentionsDelay, isNoChange, isNotStarted, isComplete, isUnknown, explainsNoWork, givesDependency, extractResponsible,
   addDays, startOfDay,
 };

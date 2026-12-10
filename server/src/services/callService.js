@@ -17,6 +17,7 @@ const checklist = require('./checklistEngine');
 const daily = require('./dailyRecords');
 const P = require('./planning');
 const understanding = require('./understanding');
+const importance = require('./importance');
 const detour = require('./detour');
 const spoken = require('./spoken');
 
@@ -24,7 +25,7 @@ const httpError = (status, message, data) => Object.assign(new Error(message), {
 const progressOf = (state) => (!state ? null : state.sections ? checklist.progress(state) : { step: Math.max(state.idx + 1, 1), total: (state.agenda || []).length, mode: state.mode });
 const ctxArgs = (conv) => ({
   project: conv.project, building: conv.building, floor: conv.floor, engineer: conv.engineer,
-  scope: conv.scope, activities: conv.activities, initiator: conv.initiator || 'admin', conversation: conv._id,
+  scope: conv.scope, activities: conv.activities, initiator: conv.initiator || 'admin', conversation: conv._id, purpose: conv.purpose,
 });
 
 /* ------------------------------------------------------------------ */
@@ -45,6 +46,12 @@ function engMsg(conv, answer) {
   };
 }
 const heardOf = (conv, answer) => HEARD.get(conv)?.raw || answer;
+/** The engineer's message with the chatbot's judgement: is it important (kept when the conversation ends)? */
+function engMsgJudged(conv, answer, how) {
+  const msg = engMsg(conv, answer);
+  const j = importance.judge({ text: msg.text, ...how });
+  return { ...msg, important: j.important, ...(j.note ? { note: j.note } : {}) };
+}
 
 /** What is already recorded in this conversation (for the AI's understanding). */
 function factsOf(state) {
@@ -95,6 +102,22 @@ async function alertOffice(conv, d) {
     realtime.toAdmins('safety:alert', payload);
     log.warn('safety.incident_reported', { conversation: String(conv._id), ...payload });
   } catch (e) { log.warn('safety.alert_failed', { conversation: String(conv._id), error: e.message }); }
+}
+
+/** An issue is still not resolved by its date: every admin sees it at once, to reply with the reason or a plan. */
+async function alertIssue(conv, records, answer) {
+  try {
+    const [who, project] = await Promise.all([
+      User.findById(conv.engineer?._id || conv.engineer).select('name').lean(),
+      Project.findById(conv.project?._id || conv.project).select('name').lean(),
+    ]);
+    const payload = {
+      conversationId: conv._id, projectId: conv.project?._id || conv.project, engineer: who?.name || 'Site engineer', engineerId: who?._id || conv.engineer?._id || conv.engineer, project: project?.name || null,
+      items: records.map((r) => ({ id: r.itemId || null, description: r.value, dueDate: r.previousValue || null })), said: answer, at: new Date(),
+    };
+    realtime.toAdmins('issue:alert', payload);
+    log.warn('issue.not_resolved', { conversation: String(conv._id), ...payload });
+  } catch (e) { log.warn('issue.alert_failed', { conversation: String(conv._id), error: e.message }); }
 }
 
 /**
@@ -150,7 +173,7 @@ async function beginDetour(conv, U, { parked, ctx }) {
 async function startDetour(conv, heard, U, { by, via, ctx }) {
   const parked = openQuestionOf(conv.state);
   const d = await beginDetour(conv, U, { parked, ctx });
-  conv.messages.push({ ...engMsg(conv, heard), by, via, check: { verdict: 'new_topic', understood: d.detour.summary, source: U.ai ? 'ai' : 'rule' } });
+  conv.messages.push({ ...engMsgJudged(conv, heard, { kind: 'new_topic', note: d.detour.summary }), by, via, check: { verdict: 'new_topic', understood: d.detour.summary, source: U.ai ? 'ai' : 'rule' } });
   const phrased = await llm.phraseQuestion(d.message, conv.language);
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
   conv.lastActivityAt = new Date();
@@ -204,7 +227,7 @@ async function answerDetour(conv, heard, { by, via }) {
   if (r.ops.length) await applyOps(r.ops, conv);
   conv.state = state;
   conv.markModified('state');
-  conv.messages.push({ ...engMsg(conv, heard), by, via, ...(r.clarify ? { check: { verdict: 'meaningless', understood: null, source: 'rule' } } : {}) });
+  conv.messages.push({ ...engMsgJudged(conv, heard, { kind: r.clarify ? 'unclear' : 'new_topic', records, note: r.summaryLine || null }), by, via, ...(r.clarify ? { check: { verdict: 'meaningless', understood: null, source: 'rule' } } : {}) });
   const phrased = await llm.phraseQuestion(message, conv.language);
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
   conv.lastActivityAt = new Date();
@@ -295,7 +318,7 @@ async function noteRelated(conv, heard, U, { by, via, ctx, question }) {
   st._related = { q: question, n: 1 };
   conv.state = st;
   conv.markModified('state');
-  conv.messages.push({ ...engMsg(conv, heard), by, via, check: { verdict: 'ok', understood: `${info.aboutReason ? 'More on the reason' : 'Related information'}: ${info.detail}`, source: U.ai ? 'ai' : 'rule' } });
+  conv.messages.push({ ...engMsgJudged(conv, heard, { kind: 'related', note: `${info.label ? `${info.label}: ` : ''}${info.aboutReason ? 'reason' : 'said'}: ${info.detail}` }), by, via, check: { verdict: 'ok', understood: `${info.aboutReason ? 'More on the reason' : 'Related information'}: ${info.detail}`, source: U.ai ? 'ai' : 'rule' } });
   const short = info.detail.length > 120 ? `${info.detail.slice(0, 117)}…` : info.detail;
   const text = U.related.followUp
     || `Thanks — ${info.aboutReason ? "I've added that to the reason" : "I've noted that"}: "${short}". ${followOn(question, U.expected, { w: info.w, blocked: U.related.blocked })}`;
@@ -354,7 +377,7 @@ async function startCall(args) {
   return startActivityCall(args);
 }
 
-async function startActivityCall({ project, building, floor, engineer, channel = 'chat', startedBy, startedById, scope, activities, trigger = 'manual', next, intro }) {
+async function startActivityCall({ project, building, floor, engineer, channel = 'chat', startedBy, startedById, scope, activities, trigger = 'manual', next, intro, lead, purpose }) {
   const isEngineerScope = scope === 'engineer' || (Array.isArray(activities) && activities.length > 0);
   if (!project || !engineer) throw httpError(400, 'Project and engineer are required');
   if (!isEngineerScope && (!building || !floor)) throw httpError(400, 'Building and floor are required');
@@ -391,12 +414,13 @@ async function startActivityCall({ project, building, floor, engineer, channel =
   // The engineer opened the update themselves (from the app): the AI receives the report like the project office
   const initiator = trigger === 'manual' && startedById && String(startedById) === String(engineer) && channel === 'chat' ? 'engineer' : 'admin';
   const args = { project, building: building || '', floor: floor || '', engineer, scope: isEngineerScope ? 'engineer' : 'location', activities: activityIds, initiator };
-  const ctx = await loadContext(args);
+  const ctx = await loadContext({ ...args, purpose });
+  if (lead) ctx.lead = lead; // said right after the greeting: why this conversation starts (e.g. the productivity follow-up)
   const { state, message } = engine.start(ctx);
   const language = eng.language || 'english';
   const text = `${intro ? `${intro}\n\n` : ''}${await llm.phraseQuestion(message, language)}`;
   const conv = await Conversation.create({
-    ...args, channel, language, trigger, startedBy: startedById, state, ...(next ? { next } : {}),
+    ...args, channel, language, trigger, startedBy: startedById, state, ...(next ? { next } : {}), ...(purpose ? { purpose } : {}),
     communicationStatus: 'pending', lastActivityAt: new Date(),
     messages: [{ role: 'ai', text, via: channel === 'voice' ? 'voice' : channel === 'whatsapp' ? 'whatsapp' : 'app' }],
   });
@@ -475,6 +499,10 @@ async function answerCall(conv, text, { by, via = 'app', alternatives = [], conf
   const ctx = building ? await daily.loadBuildingContext(conv) : await loadContext(ctxArgs(conv));
   const U = await understandTurn(conv, heard, ctx, { via, alternatives: alts, confidence: conf });
   HEARD.set(conv, { raw: heard, understood: U.text || heard, fixes: U.fixes || [], source: U.source, alternatives: alts, confidence: conf });
+  // "sorry, I wanted to say 678": the engineer corrects the figure given just before — not an answer (or an
+  // unclear / unrelated one) to the question now asked: it goes to the engine as said
+  const corrects = !building && !conv.state?._challenge && engine.isCorrection(conv.state, ctx, heard);
+  if (corrects) return answerWork(conv, heard, { by, via, ctx, U: null });
   if (U.action === 'detour') return startDetour(conv, heard, U, { by, via, ctx });
   const pendingNow = conv.state?._challenge || null;
   if (U.action === 'clarify' && (!pendingNow || pendingNow.kind === 'clarify')) {
@@ -492,16 +520,17 @@ async function answerCall(conv, text, { by, via = 'app', alternatives = [], conf
       const seen = rest._related && rest._related.q === question ? rest._related.n : 0;
       if (seen < 1) return noteRelated(conv, heard, U, { by, via, ctx, question });
       // the second time: noted as well, and the question is left for now instead of being asked a third time
-      await saveRelated(conv, heard, U, ctx);
+      const info = await saveRelated(conv, heard, U, ctx);
+      const keep = { note: `${info.label ? `${info.label}: ` : ''}${info.aboutReason ? 'reason' : 'said'}: ${info.detail}` };
       return building
-        ? answerChecklist(conv, 'skip', { ...opts, lead: "Thanks, I've noted that too. Let's leave this question for now." })
-        : answerWork(conv, 'skip', { ...opts, lead: "Thanks, I've noted that too." });
+        ? answerChecklist(conv, 'skip', { ...opts, keep, lead: "Thanks, I've noted that too. Let's leave this question for now." })
+        : answerWork(conv, 'skip', { ...opts, keep, lead: "Thanks, I've noted that too." });
     }
   }
   return building ? answerChecklist(conv, answer, opts) : answerWork(conv, answer, opts);
 }
 
-async function answerWork(conv, answer, { by, via, ctx, U = null, lead = null }) {
+async function answerWork(conv, answer, { by, via, ctx, U = null, lead = null, keep = null }) {
   // an earlier answer was questioned: a "why?" (challenge) or "that was not an answer" (clarify)
   const pending = conv.state?._challenge || null;
   let stateIn = conv.state;
@@ -560,12 +589,20 @@ async function answerWork(conv, answer, { by, via, ctx, U = null, lead = null })
   // 1. Store every Q&A / extracted fact immediately
   const problems = [];
   const base = { conversation: conv._id, project: conv.project, building: conv.building, floor: conv.floor, engineer: conv.engineer, answer: heardOf(conv, answer) };
+  // the chatbot's judgement of the answer: important ones are kept (with their question) when the conversation ends
+  const how = keep ? 'forced'
+    : pending && pending.kind !== 'clarify' ? (explanation === NOT_EXPLAINED ? 'unclear' : explanation ? 'explained' : 'corrected')
+      : thought?.kind === 'gave_up' ? 'retry'
+        : out.records.some((r) => r.field === 'follow_up_not_resolved') ? 'unresolved'
+          : U?.action === 'answer_then_detour' ? 'new_topic' : 'answer';
+  const judged = engMsgJudged(conv, answer, { kind: how, records: out.records, ai: U?.ai || null, note: keep ? keep.note : thought?.understood || null });
+  // a routine answer that recorded nothing ("ok", "yes", "no issue") is not stored as a record either
   const toSave = out.records.length ? out.records
     : thought?.kind === 'gave_up' ? [{ question: stateIn.lastQuestion, category: 'note', field: 'not_understood', value: 'Not reported', kind: 'note', flags: ['not_understood'] }]
-    : [{ question: conv.state.lastQuestion, category: 'note', field: 'answer', value: answer, kind: 'note' }];
+      : judged.important && !keep ? [{ question: conv.state.lastQuestion, category: 'note', field: 'answer', value: answer, kind: 'note' }] : [];
   let saved = [];
   try {
-    saved = await Record.insertMany(toSave.map((r) => ({ ...base, ...r })));
+    if (toSave.length) saved = await Record.insertMany(toSave.map((r) => ({ ...base, ...r })));
   } catch (e) {
     log.error('records.save_failed', { conversation: String(conv._id), error: e.message, stack: e.stack });
     problems.push({ step: 'saving the answer details', error: e.message });
@@ -574,8 +611,11 @@ async function answerWork(conv, answer, { by, via, ctx, U = null, lead = null })
   // 2. Update activities / progress history / milestones / action items (each step on its own)
   const applied = await applyOps(out.ops, conv);
   problems.push(...applied.failed.map((f) => ({ step: f.step, error: f.error })));
+  // an issue not resolved by its date: the project office is alerted at once (its reply goes back to the engineer)
+  const notResolved = out.records.filter((r) => r.field === 'follow_up_not_resolved');
+  if (notResolved.length) await alertIssue(conv, notResolved, answer);
 
-  conv.messages.push({ ...engMsg(conv, answer), by, via, ...(thought ? { check: { verdict: thought.kind === 'ok' ? 'ok' : thought.code, understood: thought.understood || null, source: thought.source } } : {}) });
+  conv.messages.push({ ...judged, by, via, ...(thought ? { check: { verdict: thought.kind === 'ok' ? 'ok' : thought.code, understood: thought.understood || null, source: thought.source } } : {}) });
   // the question was answered (or left): "related information" counting starts again for the next one
   conv.state = { ...out.state, _related: null, ...(conv.state?._memory ? { _memory: conv.state._memory } : {}) };
   conv.summary = out.state.summary;
@@ -617,6 +657,7 @@ async function answerWork(conv, answer, { by, via, ctx, U = null, lead = null })
   }
   const phrased = await llm.phraseQuestion(reply, conv.language);
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
+  if (out.done) importance.compact(conv);
   await conv.save();
 
   let report = null;
@@ -636,6 +677,7 @@ async function answerWork(conv, answer, { by, via, ctx, U = null, lead = null })
   return {
     next: next && { conversationId: next.conv._id, scope: next.conv.scope },
     message: out.done ? `${reply}${next ? " Now today's site report for your work." : ''}` : phrased, done: out.done, savedRecords: saved.length,
+    spoken: phrased, // the chatbot's last words (a phone call ends with them; the stored chat keeps only the important points)
     report: report && { _id: report._id, fileName: report.fileName, version: report.version },
     progress: progressOf(out.state), extracted: hints || null,
   };
@@ -654,7 +696,7 @@ async function askChallenge(conv, answer, ch, { by, via, ctx }) {
     _challenged: [...(conv.state?._challenged || []), ch.key],
   };
   conv.markModified('state');
-  conv.messages.push({ ...engMsg(conv, answer), by, via, check: { verdict: ch.code, understood: ch.understood || null, source: ch.source } });
+  conv.messages.push({ ...engMsgJudged(conv, answer, { kind: 'questioned', note: ch.understood || null }), by, via, check: { verdict: ch.code, understood: ch.understood || null, source: ch.source } });
   const phrased = await llm.phraseQuestion(ch.followUp, conv.language);
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
   conv.lastActivityAt = new Date();
@@ -679,7 +721,7 @@ async function askClarify(conv, answer, thought, state, tries, { by, via }) {
   const text = thought.followUp || `Sorry, I could not understand "${said.length > 40 ? `${said.slice(0, 37)}…` : said}". ${question}`;
   conv.state = { ...state, _challenge: { kind: 'clarify', tries, question, followUp: text, code: thought.code, source: thought.source } };
   conv.markModified('state');
-  conv.messages.push({ ...engMsg(conv, answer), by, via, check: { verdict: thought.code, understood: thought.understood || null, source: thought.source } });
+  conv.messages.push({ ...engMsg(conv, answer), important: false, by, via, check: { verdict: thought.code, understood: thought.understood || null, source: thought.source } });
   const phrased = await llm.phraseQuestion(text, conv.language);
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
   conv.lastActivityAt = new Date();
@@ -698,7 +740,7 @@ async function repeatChallenge(conv, answer, pending, { by, via }) {
   const text = `Sorry, I could not understand "${answer.length > 40 ? `${answer.slice(0, 37)}…` : answer}". ${pending.followUp}`;
   conv.state = { ...conv.state, _challenge: { ...pending, tries: (pending.tries || 0) + 1 } };
   conv.markModified('state');
-  conv.messages.push({ ...engMsg(conv, answer), by, via, check: { verdict: 'meaningless', understood: null, source: 'rule' } });
+  conv.messages.push({ ...engMsg(conv, answer), important: false, by, via, check: { verdict: 'meaningless', understood: null, source: 'rule' } });
   const phrased = await llm.phraseQuestion(text, conv.language);
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
   conv.lastActivityAt = new Date();
@@ -713,7 +755,7 @@ async function askAgain(conv, answer, pending, state, { by, via }) {
   conv.state = state;
   conv.markModified('state');
   const text = `Okay. ${pending.question || state.lastQuestion || ''}`.trim();
-  conv.messages.push({ ...engMsg(conv, answer), by, via });
+  conv.messages.push({ ...engMsg(conv, answer), important: false, by, via });
   const phrased = await llm.phraseQuestion(text, conv.language);
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
   conv.lastActivityAt = new Date();
@@ -730,7 +772,7 @@ async function recoverTurn(conv, answer, { by, via, step, error }) {
   const failedBefore = (() => { let k = 0; for (let i = conv.messages.length - 1; i >= 0 && k < 5; i -= 1) { const m = conv.messages[i]; if (m.role === 'engineer') continue; if (m.role === 'ai' && /^Sorry, I could not process that answer/.test(m.text)) k += 1; else break; } return k; })();
   if (failedBefore >= 2) {
     const text = 'Sorry, I am having trouble saving this answer. Everything you told me so far is saved, and the project office has been informed — they will follow up with you.';
-    conv.messages.push({ ...engMsg(conv, answer), by, via });
+    conv.messages.push({ ...engMsgJudged(conv, answer, {}), by, via });
     conv.messages.push({ role: 'ai', text, via: via === 'voice' ? 'voice' : via });
     conv.saveErrors = [...(conv.saveErrors || []), { at: new Date(), step, error: error.message, answer }].slice(-50);
     conv.status = 'completed';
@@ -738,13 +780,14 @@ async function recoverTurn(conv, answer, { by, via, step, error }) {
     conv.communicationStatus = 'completed';
     conv.summary = `${conv.summary ? `${conv.summary} · ` : ''}Stopped after an answer could not be processed 3 times — please check with the engineer`;
     conv.lastActivityAt = new Date();
+    importance.compact(conv);
     await conv.save();
     await sendToWhatsApp(conv, text);
     notify(conv, 'call:update', { done: true });
     return { message: text, done: true, savedRecords: 0, report: null, progress: progressOf(conv.state), extracted: null, recovered: true };
   }
   const text = `Sorry, I could not process that answer. Please say it again in a different way.${again ? ` ${again}` : ''}`;
-  conv.messages.push({ ...engMsg(conv, answer), by, via });
+  conv.messages.push({ ...engMsgJudged(conv, answer, {}), by, via });
   conv.messages.push({ role: 'ai', text, via: via === 'voice' ? 'voice' : via });
   conv.saveErrors = [...(conv.saveErrors || []), { at: new Date(), step, error: error.message, answer }].slice(-50);
   conv.lastActivityAt = new Date();
@@ -883,11 +926,12 @@ async function startChecklist({ project, engineer, buildingId, channel = 'chat',
   return { conv, message: text, delivery };
 }
 
-async function answerChecklist(conv, answer, { by, via, ctx: given = null, U = null, lead = null }) {
+async function answerChecklist(conv, answer, { by, via, ctx: given = null, U = null, lead = null, keep = null }) {
   let ctx = given;
   let out;
   let explained = null;
   let corrected = false;
+  let redo = false; // "no, that is wrong" without the right figure: the read-back asks again
   let clarifyTries = 0;
   let stateBefore = conv.state;
   try {
@@ -910,7 +954,7 @@ async function answerChecklist(conv, answer, { by, via, ctx: given = null, U = n
         explained = { section: pending.section, question: pending.followUp, answer: check.meaningless(answer) ? NOT_EXPLAINED : answer, code: pending.code, at: new Date() };
         stateIn = { ...rest, explanations: [...(rest.explanations || []), explained] };
         useAnswer = 'yes';
-      } else { stateIn = rest; corrected = true; useAnswer = how === 'redo' ? 'no' : check.correctionOf(answer); }
+      } else { stateIn = rest; corrected = true; redo = how === 'redo'; useAnswer = redo ? 'no' : check.correctionOf(answer); }
     }
     stateBefore = stateIn;
     out = checklist.reply(stateIn, ctx, useAnswer);
@@ -960,7 +1004,18 @@ async function answerChecklist(conv, answer, { by, via, ctx: given = null, U = n
     out.records = [...out.records, { question: conv.state?._challenge?.followUp, category: 'verification', field: 'correction', value: answer, kind: 'note', flags: ['challenged'] }];
   }
 
-  conv.messages.push({ ...engMsg(conv, answer), by, via, ...(thought ? { check: { verdict: thought.kind === 'ok' ? 'ok' : thought.code, understood: thought.understood || null, source: thought.source } } : {}) });
+  // the chatbot's judgement of the answer: important ones are kept (with their question) when the conversation ends
+  const how = keep ? 'forced'
+    : explained ? (explained.answer === NOT_EXPLAINED ? 'unclear' : 'explained')
+      : redo ? 'again'
+        : corrected ? 'corrected'
+          : thought?.kind === 'gave_up' ? 'retry'
+            : questioned ? 'questioned'
+              : U?.action === 'answer_then_detour' ? 'new_topic' : 'answer';
+  const judged = engMsgJudged(conv, answer, { kind: how, records: out.records, ai: U?.ai || null, note: keep ? keep.note : thought?.understood || null });
+  // a routine answer ("yes" to a read-back, "no issue") is not stored as a record either
+  if (!judged.important) out.records = (out.records || []).filter((r) => r.category !== 'checklist');
+  conv.messages.push({ ...judged, by, via, ...(thought ? { check: { verdict: thought.kind === 'ok' ? 'ok' : thought.code, understood: thought.understood || null, source: thought.source } } : {}) });
   out.state = { ...out.state, _related: null, ...(conv.state?._memory ? { _memory: conv.state._memory } : {}) };
   if (U?.action === 'answer_then_detour') {
     conv.state = out.state;
@@ -971,7 +1026,7 @@ async function answerChecklist(conv, answer, { by, via, ctx: given = null, U = n
   conv.messages.push({ role: 'ai', text: phrased, via: via === 'voice' ? 'voice' : via });
   const problems = [];
   try {
-    await Record.insertMany(out.records.map((r) => ({ conversation: conv._id, project: conv.project, building: conv.building, engineer: conv.engineer, answer: heardOf(conv, answer), ...r })));
+    if (out.records.length) await Record.insertMany(out.records.map((r) => ({ conversation: conv._id, project: conv.project, building: conv.building, engineer: conv.engineer, answer: heardOf(conv, answer), ...r })));
   } catch (e) { problems.push({ step: 'saving the answer details', error: e.message }); }
 
   // save each confirmed section straight away (and the chat with it)
@@ -997,6 +1052,7 @@ async function answerChecklist(conv, answer, { by, via, ctx: given = null, U = n
     conv.communicationStatus = 'completed';
     conv.corrected = (out.state.corrections || 0) > 0;
     conv.summary = `Daily report ${conv.reportDate}${out.state.notReported?.length ? ` · Not reported: ${out.state.notReported.join(', ')}` : ''}`;
+    importance.compact(conv);
   }
   await conv.save();
   await sendToWhatsApp(conv, phrased);

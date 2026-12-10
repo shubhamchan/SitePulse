@@ -1,19 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { FiPhoneCall, FiAlertCircle, FiCheckSquare, FiPlus, FiDownload, FiClock, FiActivity, FiTrendingDown, FiCpu, FiFileText } from 'react-icons/fi';
+import { FiPhoneCall, FiAlertCircle, FiCheckSquare, FiPlus, FiDownload, FiClock, FiActivity, FiTrendingDown, FiCpu, FiFileText, FiCalendar } from 'react-icons/fi';
 import { FaWhatsapp } from 'react-icons/fa';
 import { api, downloadReportFile } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { useAsync } from '../lib/useAsync.js';
 import { useRealtime } from '../lib/realtime.js';
 import { fmtShort, fmtDT, greeting, isOverdue, cap, relTime } from '../lib/format.js';
+import ActivitiesAbout from '../components/ActivitiesAbout.jsx';
 import { num, actualText, varianceText, plannedPercent, scheduleBadge, CATEGORY_LABEL } from '../lib/progress.js';
 import { Badge, Card, EmptyState, ErrorBanner, PageHeader, Segmented, Spinner, StatCard, useToast } from '../components/ui.jsx';
 import { PlanBar } from '../components/charts.jsx';
 import StartCallModal from '../components/StartCallModal.jsx';
 import RoundModal from '../components/RoundModal.jsx';
+import HoverText from '../components/HoverText.jsx';
 
 const PROJECT_KEY = 'site.dashboardProject';
+// a report's activities with their floors; an older report kept only the names (one per floor: shown once each)
+const reportActs = (r) => {
+  const a = (r.activities || []).filter((x) => x && x.activity);
+  return a.length ? a : [...new Set(r.activityNames || [])].map((activity) => ({ activity }));
+};
 const readPref = () => { try { return localStorage.getItem(PROJECT_KEY) || ''; } catch { return ''; } };
 
 export default function Dashboard() {
@@ -23,10 +30,13 @@ export default function Dashboard() {
   const projects = useAsync(() => api.get('/projects'), []);
   const { data, error, loading, reload } = useAsync(() => api.get(`/analytics/overview${project ? `?project=${project}` : ''}`), [project]);
   const legacy = useAsync(() => api.get('/dashboard'), []);
+  const plans = useAsync(() => api.get('/monthly-plan/missing'), []); // buildings without this month's plan
   const [startOpen, setStartOpen] = useState(false);
   const [roundOpen, setRoundOpen] = useState(false);
   const [view, setView] = useState('all');
   const [group, setGroup] = useState('building'); // one row per building and activity (all floors together) or each floor
+  const [showAll, setShowAll] = useState(false); // the activity list shows the first rows (the most behind first) until "Show all"
+  const LIMIT = 8;
   const refresh = () => { reload({ silent: true }); legacy.reload({ silent: true }); };
   useRealtime('call:update', refresh);
   useRealtime('call:new', refresh);
@@ -36,16 +46,21 @@ export default function Dashboard() {
   // each building with all its floors together: one row per activity
   const buildingRows = useMemo(() => {
     const rows = (data?.byBuilding || []).flatMap((b) => b.types.map((t) => ({ ...t, project: b.project, projectName: b.projectName, building: b.building })));
-    if (view === 'behind') return rows.filter((t) => t.behindFloors > 0);
-    if (view === 'pending') return rows.filter((t) => t.pendingFloors > 0);
-    return rows;
+    const byBehind = (a, z) => (z.behindFloors || 0) - (a.behindFloors || 0) || (a.variancePts ?? 0) - (z.variancePts ?? 0);
+    if (view === 'behind') return rows.filter((t) => t.behindFloors > 0).sort(byBehind);
+    if (view === 'pending') return rows.filter((t) => t.pendingFloors > 0).sort(byBehind);
+    return rows.sort(byBehind);
   }, [data, view]);
   const activities = useMemo(() => {
     const list = data?.activities || [];
-    if (view === 'behind') return list.filter((a) => a.schedule?.behind && a.status !== 'completed');
-    if (view === 'pending') return list.filter((a) => a.status !== 'completed' && !a.updatedToday);
-    return list;
+    const byBehind = (a, z) => Number(Boolean(z.schedule?.behind)) - Number(Boolean(a.schedule?.behind)) || (a.schedule?.variance ?? 0) - (z.schedule?.variance ?? 0);
+    if (view === 'behind') return list.filter((a) => a.schedule?.behind && a.status !== 'completed').sort(byBehind);
+    if (view === 'pending') return list.filter((a) => a.status !== 'completed' && !a.updatedToday).sort(byBehind);
+    return [...list].sort(byBehind);
   }, [data, view]);
+  const shownRows = showAll ? buildingRows : buildingRows.slice(0, LIMIT);
+  const shownActs = showAll ? activities : activities.slice(0, LIMIT);
+  const total = group === 'building' ? buildingRows.length : activities.length;
   const maxReason = Math.max(1, ...(data?.reasons || []).map((r) => r.count));
   const issues = (legacy.data?.openItems || []).filter((o) => !project || String(o.project?._id || o.project) === project);
   const download = (r) => downloadReportFile(r._id, r.fileName).then((n) => toast(`Downloaded ${n}`)).catch((e) => toast(e.message, { type: 'error' }));
@@ -64,6 +79,13 @@ export default function Dashboard() {
           <button className="btn btn-primary" onClick={() => setRoundOpen(true)} disabled={!projects.data?.length}><FiCpu /> Run AI update round</button>
         </>} />
       <ErrorBanner error={error} onRetry={reload} />
+      {plans.data?.length > 0 && (
+        <div className="team-merge">
+          <FiCalendar />
+          <div><strong>Monthly plan for {new Date().toLocaleDateString('en-GB', { month: 'long' })} not entered</strong> for {plans.data.map((b) => b.name).join(', ')}. Enter it so the graphs compare the work done with the plan.</div>
+          <Link className="btn btn-primary btn-sm" to={`/dashboards/monthly-plan?building=${plans.data[0].id}`}>Enter plan</Link>
+        </div>
+      )}
       {loading && !data ? <Spinner label="Loading dashboard…" /> : data && (
         <>
           <div className="stat-grid">
@@ -122,7 +144,7 @@ export default function Dashboard() {
                         <Link to={`/calls/${c._id}`} className="list-title">{c.engineer?.name || 'Former engineer'}</Link>
                         <div className="list-sub">
                           {c.channel === 'whatsapp' && <><FaWhatsapp className="inline-icon wa-green" /> </>}{c.channel === 'voice' && <><FiPhoneCall className="inline-icon" /> </>}
-                          {(c.activities || []).map((a) => a.activity).join(', ') || [c.building, c.floor].filter(Boolean).join(' · ')} · <FiClock className="inline-icon" /> {relTime(c.createdAt)}
+                          <ActivitiesAbout activities={c.activities} fallback={[c.building, c.floor].filter(Boolean).join(' · ') || '—'} /> · <FiClock className="inline-icon" /> {relTime(c.createdAt)}
                         </div>
                       </div>
                       <Badge value={c.status === 'active' ? (c.communicationStatus || 'active') : c.status} />
@@ -141,10 +163,10 @@ export default function Dashboard() {
             ]} /></>}>
             {group === 'building' && data.activities.length > 0 ? (buildingRows.length === 0 ? <EmptyState icon={FiActivity} title="Nothing in this view" /> : (
               <div className="table-wrap">
-                <table className="table">
+                <table className="table compact">
                   <thead><tr><th>Activity · building</th><th style={{ width: '22%' }}>Progress, all floors <span className="muted small">(| = plan)</span></th><th>Done</th><th>Vs plan</th><th>Updated today</th><th>Floors behind</th></tr></thead>
                   <tbody>
-                    {buildingRows.map((t) => (
+                    {shownRows.map((t) => (
                       <tr key={`${t.project}|${t.building}|${t.key}`}>
                         <td className="col-main"><Link to={`/projects/${t.project}?building=${encodeURIComponent(t.building)}`} className="strong-link">{t.activity}</Link><div className="cell-sub">{[t.projectName, t.building, `${t.floors} floor${t.floors === 1 ? '' : 's'}`].filter(Boolean).join(' · ')}</div></td>
                         <td><PlanBar percent={t.actualPct || 0} plannedPercent={t.plannedPct} behind={t.behindFloors > 0} /></td>
@@ -159,10 +181,10 @@ export default function Dashboard() {
               </div>
             )) : activities.length === 0 ? <EmptyState icon={FiActivity} title={data.activities.length ? 'Nothing in this view' : 'No activities yet'} text={data.activities.length ? undefined : 'Open a project and add its activities with targets and the responsible engineer.'} action={!data.activities.length && <Link to="/projects" className="btn btn-primary btn-sm">Go to projects</Link>} /> : (
               <div className="table-wrap">
-                <table className="table">
+                <table className="table compact">
                   <thead><tr><th>Activity</th><th style={{ width: '22%' }}>Progress <span className="muted small">(| = plan)</span></th><th>Actual</th><th>Vs plan</th><th>Today's target</th><th>Today</th><th>Status</th></tr></thead>
                   <tbody>
-                    {activities.map((a) => (
+                    {shownActs.map((a) => (
                       <tr key={a._id}>
                         <td className="col-main"><Link to={`/activities/${a._id}`} className="strong-link">{a.activity}</Link><div className="cell-sub">{[a.projectName, a.location, a.engineer?.name].filter(Boolean).join(' · ')}</div></td>
                         <td><PlanBar percent={a.progress} plannedPercent={plannedPercent(a)} behind={a.schedule?.behind} /></td>
@@ -177,6 +199,12 @@ export default function Dashboard() {
                 </table>
               </div>
             )}
+            {total > LIMIT && (
+              <div className="card-foot">
+                <button type="button" className="link" onClick={() => setShowAll(!showAll)}>{showAll ? 'Show fewer' : `Show all ${total} activities`}</button>
+                <span className="muted small">{showAll ? '' : `showing the ${LIMIT} most behind`}</span>
+              </div>
+            )}
           </Card>
 
           <div className="grid-2">
@@ -187,8 +215,8 @@ export default function Dashboard() {
                     <li key={r._id} className="list-row">
                       <span className="file-icon">PPT</span>
                       <div className="list-main">
-                        <Link to={`/calls/${r.conversation}`} className="list-title">{(r.activityNames || []).join(', ') || 'Site update'}</Link>
-                        <div className="list-sub">{r.engineer?.name} · {fmtDT(r.generatedAt)}{r.version > 1 ? ` · v${r.version}` : ''}</div>
+                        <div className="list-title"><ActivitiesAbout activities={reportActs(r)} fallback="Site update" /></div>
+                        <div className="list-sub">{r.engineer?.name} · {fmtDT(r.generatedAt)}{r.version > 1 ? ` · v${r.version}` : ''} · <Link to={`/calls/${r.conversation}`} className="link">Open chat</Link></div>
                       </div>
                       <button className="icon-btn" title="Download PowerPoint" aria-label="Download PowerPoint" onClick={() => download(r)}><FiDownload /></button>
                     </li>
@@ -204,7 +232,11 @@ export default function Dashboard() {
                     <li key={o._id} className="list-row">
                       <span className={`cat-dot cat-${o.category}`} />
                       <div className="list-main">
-                        <div className="list-title">{o.description}</div>
+                        <div className="list-title"><HoverText text={o.description} /></div>
+                        <div className="list-sub item-where">
+                          <strong>{[o.place?.building, o.place?.floor].filter(Boolean).join(' · ') || 'No building'}</strong>
+                          {' · '}reported by {o.engineer?.name || 'project office'}
+                        </div>
                         <div className="list-sub">{o.responsible || 'Not assigned'} · <span className={isOverdue(o.dueDate) ? 'danger-text' : ''}>due {fmtShort(o.dueDate)}</span></div>
                       </div>
                       {o.escalate ? <Badge value="escalate" /> : isOverdue(o.dueDate) ? <Badge value="overdue" /> : <Badge value="open" />}

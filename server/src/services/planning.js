@@ -117,7 +117,34 @@ function forecastFinish(activity, ratePerDay, fromKey = dayKey(), workingDays) {
   return k;
 }
 
+/**
+ * The engineer gave a date for something (a completion date, a recovery date, an issue's resolution date).
+ * It is not asked about every day; it is asked:
+ *  - on the date, and every time after it;
+ *  - in between, to see how far it has got: every 6 days (5–7) when the date was more than a month away,
+ *    every 3 days (2–4) when it was 10–30 days away; a date less than 10 days away is asked on the date only.
+ * givenAt = when the date was given; lastAt = when it was last asked about (whichever is later counts).
+ */
+const CHECK_IN = { longDays: 30, longEvery: 6, midDays: 10, midEvery: 3 };
+const daysApart = (a, b) => Math.round((keyToDate(b) - keyToDate(a)) / DAY_MS);
+function checkInEvery(givenKey, dueKey) {
+  const span = daysApart(givenKey, dueKey);
+  return span > CHECK_IN.longDays ? CHECK_IN.longEvery : span >= CHECK_IN.midDays ? CHECK_IN.midEvery : null;
+}
+function checkInDue({ date, givenAt, lastAt, today }) {
+  if (!date) return true;
+  const todayKey = today || dayKey();
+  const due = dayKey(date);
+  if (todayKey >= due) return true;
+  const given = dayKey(givenAt || lastAt || todayKey);
+  const every = checkInEvery(given, due);
+  if (!every) return false;
+  const last = [givenAt, lastAt].filter(Boolean).map((d) => dayKey(d)).sort().pop() || given;
+  return daysApart(last, todayKey) >= every;
+}
+
 module.exports = {
   dayKey, keyToDate, addDaysKey, isWorkingDay, workingDaysBetween, previousWorkingDay, nextWorkingDay,
   isQuantity, targetFor, percentOf, plannedToDate, scheduleStatus, forecastFinish, DEFAULT_WORKING_DAYS,
+  checkInDue, checkInEvery, CHECK_IN, daysApart,
 };

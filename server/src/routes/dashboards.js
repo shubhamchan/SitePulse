@@ -14,6 +14,8 @@ router.get('/meta', wrap(async (req, res) => {
   res.json(meta);
 }));
 router.get('/portfolio', requireRole('admin'), wrap(async (req, res) => res.json(await D.portfolio(req.user, req.query))));
+// where each building stands today (current phase from its progress, days late, days left): shown on every dashboard
+router.get('/status', requireRole('admin'), wrap(async (req, res) => res.json(await D.buildingStatus(req.user, req.query))));
 // PowerPoint export (admin only): title slide, summary slide, one slide per chart / table
 router.get('/:kind/export.pptx', requireRole('admin'), wrap(async (req, res) => {
   const { buildDashboardPpt } = require('../services/dashboardPpt');

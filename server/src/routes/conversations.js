@@ -16,7 +16,7 @@ router.get('/', wrap(async (req, res) => {
   if (!isAdmin(req)) q.engineer = req.user._id;
   if (req.query.from || req.query.to) q.createdAt = { ...(req.query.from ? { $gte: new Date(req.query.from) } : {}), ...(req.query.to ? { $lte: new Date(`${req.query.to}T23:59:59Z`) } : {}) };
   const list = await Conversation.find(q).sort({ createdAt: -1 }).limit(Math.min(+req.query.limit || 100, 500))
-    .select(isAdmin(req) ? '-state -messages' : '-state -messages -report -saveErrors').populate('project', 'name').populate('engineer', 'name').populate('activities', 'activity unit').lean();
+    .select(isAdmin(req) ? '-state -messages' : '-state -messages -report -saveErrors').populate('project', 'name').populate('engineer', 'name').populate('activities', 'activity unit building floor').lean();
   const counts = await Record.aggregate([
     { $match: { conversation: { $in: list.map((c) => c._id) } } },
     { $group: { _id: '$conversation', total: { $sum: 1 }, verify: { $sum: { $cond: [{ $eq: ['$confirmation', 'verify'] }, 1, 0] } } } },
@@ -28,7 +28,7 @@ router.get('/', wrap(async (req, res) => {
 // One call with messages, stored records and progress
 router.get('/:id', wrap(async (req, res) => {
   const conv = await Conversation.findById(req.params.id)
-    .populate('project', 'name').populate('engineer', 'name language phone').lean();
+    .populate('project', 'name').populate('engineer', 'name language phone').populate('activities', 'activity building floor').lean();
   if (!conv) return res.status(404).json({ error: 'Not found' });
   if (!canAccess(req, conv)) return res.status(403).json({ error: 'Not allowed' });
   const admin = isAdmin(req);
@@ -114,6 +114,7 @@ router.post('/:id/abandon', wrap(async (req, res) => {
   if (conv.status === 'active') {
     conv.status = 'abandoned';
     conv.communicationStatus = 'abandoned';
+    require('../services/importance').compact(conv); // only the important answers given so far are kept
     await conv.save();
     notify(conv, 'call:update', { done: false });
   }
